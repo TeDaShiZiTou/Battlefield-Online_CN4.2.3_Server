@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>GameLauncher</AssemblyName>
+    <StartupObject>BfoOffline.FrameworkEntry</StartupObject>
+    <Product>Battlefield Online Offline Launcher</Product>
+    <Title>GameLauncher</Title>
+    <!-- Automatically enable the Patcher skin build when local skin PNGs and
+         VideoOptions.bin.gz are supplied; otherwise build with the built-in
+         WinForms LauncherWindow so a pure-source clone compiles out of the box. -->
+    <HasPatcherSkin Condition="Exists('Assets/Patcher/OfflineBackground.png') and Exists('../launcher-framework/Assets/VideoOptions.bin.gz')">true</HasPatcherSkin>
+    <DefineConstants Condition="'$(HasPatcherSkin)' == 'true'">$(DefineConstants);PATCHER_SKIN</DefineConstants>
+    <ApplicationIcon Condition="Exists('../../battlefieldonline.ico')">../../battlefieldonline.ico</ApplicationIcon>
+    <!-- One x86 launcher runs natively on 32-bit Windows and under WoW64 on
+         64-bit Windows. This is the compatibility build distributed to users. -->
+    <PlatformTarget>x86</PlatformTarget>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+    <DebugType>none</DebugType>
+    <Version>2.0.0</Version>
+    <Copyright>特大狮子头开发 免费使用 不得倒卖</Copyright>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../launcher-framework/*.cs" Link="Framework/%(Filename)%(Extension)" />
+    <PackageReference Include="SharpZipLib" Version="1.4.2" />
+    <PackageReference Include="System.Text.Json" Version="8.0.6" />
+    <Reference Include="Microsoft.VisualBasic" />
+    <EmbeddedResource Include="Assets/Patcher/*.png" LogicalName="Patcher.%(Filename).png" Condition="'$(HasPatcherSkin)' == 'true'" />
+    <EmbeddedResource Include="Assets/Patcher/manifest.json" LogicalName="Patcher.manifest.json" Condition="Exists('Assets/Patcher/manifest.json')" />
+    <EmbeddedResource Include="../launcher-framework/Assets/VideoOptions.bin.gz" LogicalName="Patcher.VideoOptions.bin.gz" WithCulture="false" Condition="Exists('../launcher-framework/Assets/VideoOptions.bin.gz')" />
+    <EmbeddedResource Include="../launcher-framework/Assets/Dependencies/*.dll.gz" LogicalName="Dependency.%(Filename)" WithCulture="false" Condition="Exists('../launcher-framework/Assets/Dependencies/System.Text.Json.dll.gz')" />
+    <EmbeddedResource Include="../../battlefieldonline.ico" LogicalName="Patcher.icon.ico" Condition="Exists('../../battlefieldonline.ico')" />
+    <Content Include="Assets/Native/e_sqlite3.dll" Condition="Exists('Assets/Native/e_sqlite3.dll')">
+      <Link>e_sqlite3.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Assets/Native/LICENSE-Apache-2.0.txt" Condition="Exists('Assets/Native/LICENSE-Apache-2.0.txt')">
+      <Link>THIRD-PARTY-NOTICES.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+</Project>

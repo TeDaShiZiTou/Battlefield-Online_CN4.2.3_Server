@@ -1,0 +1,78 @@
+# .NET build outputs & IDE files
+offline/launcher-csharp/bin/
+offline/launcher-csharp/obj/
+offline/launcher-framework/publish/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.pdb
+
+# Python bytecode & caches
+*.pyc
+*.pyo
+__pycache__/
+
+# Game client binaries, archives, and third-party native assets
+bin/
+Data/
+offline/Data/
+offline/runtime/caches/
+offline/runtime/mods/
+offline/runtime/prebuilt/
+offline/runtime/*.exe
+offline/runtime/*.dll
+offline/runtime/*.zip
+offline/runtime/*.ini
+offline/runtime/*.manifest
+offline/runtime/info.txt
+offline/launcher-csharp/Assets/Patcher/*.png
+offline/launcher-csharp/Assets/Patcher/*.bin
+offline/launcher-csharp/Assets/Native/*.dll
+offline/launcher-framework/Assets/
+battlefieldonline.ico
+GameLauncher.exe
+GameLauncher.exe.config
+e_sqlite3.dll
+
+# Saves, logs, crash dumps, and backups
+offline/save/
+offline/evidence/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.bak
+*.dmp
+*.log
+*.jsonl
+*.tmp
+
+# Private local configuration and generated reports
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.dump
+*.hdmp
+*.stackdump
+*.key
+*.pfx
+*.p12
+cookies*.txt
+Login Data
+Local State
+User Data/
+/atomic-write.json
+/laa.json
+/check.json
+/self-test.json
+/consistency.json
+/verify-bots.json
+/native-fragment.json
+/shop-audit.json
+/wallet-http.json
