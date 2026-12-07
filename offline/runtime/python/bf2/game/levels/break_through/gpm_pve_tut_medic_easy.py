@@ -111,6 +111,24 @@ def printIndent(text):
   
 def init():
   # events hook
+  global g_step, g_controlPoints, g_team, g_enemyTeam, g_firstSpawn, g_deathCount
+  global activeMissions, g_allObjectSpawners, g_allSpawnPoints, g_allMissionPoints
+  global g_missionID, g_localPlayer, g_rootFrame, g_lastKit, g_spawnedObjects
+  g_step = 0
+  g_controlPoints = []
+  g_team = 2
+  g_enemyTeam = 1
+  g_firstSpawn = 1
+  g_deathCount = 0
+  activeMissions = []
+  g_allObjectSpawners = {}
+  g_allSpawnPoints = {}
+  g_allMissionPoints = {}
+  g_missionID = 0
+  g_localPlayer = None
+  g_rootFrame = None
+  g_lastKit = None
+  g_spawnedObjects = {}
   if g_debug: print "gpm_pve_basic_easy init()"
   host.registerGameStatusHandler(onGameStatusChanged)
   if host.sgl_getIsAIGame() == 1:
@@ -162,6 +180,18 @@ def deinit():
   
   if g_debug: print "gpm_pve_basic_easy.py uninitialized"
 
+def _ensureTrainingLocalTeam():
+  global g_team, g_enemyTeam, g_localPlayer
+  for p in bf2.playerManager.getPlayers():
+    if g_localPlayer == None or not p.isAIPlayer():
+      g_localPlayer = p
+      if not p.isAIPlayer():
+        break
+  if g_localPlayer != None and g_localPlayer.getTeam() != 2:
+    g_localPlayer.setTeam(2)
+  g_team = 2
+  g_enemyTeam = 1
+
 def onGameStatusChanged(status):
   global g_controlPoints
   global g_team
@@ -190,18 +220,7 @@ def onGameStatusChanged(status):
       else:
         cp.flagPosition = Bottom
         
-    for p in bf2.playerManager.getPlayers():
-      if g_localPlayer == None or not p.isAIPlayer():
-        g_team = p.getTeam()
-        g_localPlayer = p
-        if not p.isAIPlayer():
-          break
-
-    if g_team == 1:
-      g_enemyTeam = 2
-    else:
-      g_team = 2
-      g_enemyTeam = 1
+    _ensureTrainingLocalTeam()
       
     host.registerHandler('ControlPointChangedOwner', onCPStatusChange)
     host.registerHandler('TicketLimitReached', onTicketLimitReached)
@@ -267,6 +286,7 @@ def onGameStatusChanged(status):
     for spawnPoint in g_allSpawnPoints.values():
       spawnPoint.spawnPoint_setParam('active', False)
     
+    _ensureTrainingLocalTeam()
     global g_StartSP
     ActiveSpawnPoint(g_StartSP, True)
 
@@ -749,9 +769,12 @@ def onPlayerRevived(victim, attacker):
 def onPlayerSpawn(player, vehicle):
   global g_firstSpawn
   global g_team
+  global g_localPlayer
 
   if g_debug: print "onPlayerSpawn"
   player.killed = False
+  if g_localPlayer == None and not player.isAIPlayer():
+    g_localPlayer = player
 
   rootVehicle = bf2.objectManager.getRootParent(player.getVehicle())
 
@@ -771,7 +794,7 @@ def onPlayerSpawn(player, vehicle):
     round_mission = Round_Mission(None)
     round_mission.startMission()
    
-  if player.index == g_localPlayer.index:
+  if g_localPlayer != None and player.index == g_localPlayer.index:
     player.getVehicle().setPythonGLComp(PE_NoAmmo) 
 
   onMissionPlayerSpawn(player, vehicle)

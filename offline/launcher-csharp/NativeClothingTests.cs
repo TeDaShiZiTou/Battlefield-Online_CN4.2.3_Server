@@ -42,7 +42,8 @@ internal static partial class NativeFragmentTests
             userInfoVa: Va(0x4004),
             appearVa: Va(0x4008),
             findItemVa: Va(0x2000),
-            previewFillVa: Va(0x2100));
+            previewFillVa: Va(0x2100),
+            stageMgrVa: Va(0x400C));
         check(helper.Length <= ClothingPatch.HelperReserve, "clothing helper fits within .oflocal reserve (" + helper.Length + " bytes)");
         m.Put(0x1000, helper);
 
@@ -147,6 +148,7 @@ internal static partial class NativeFragmentTests
         m.W(0x4000, m.At(0x4800).ToInt32()); // RoomData*
         m.W(0x4004, m.At(0x5000).ToInt32()); // UserInfo*
         m.W(0x4008, m.At(0x6000).ToInt32()); // BFOCharAppearanceManager*
+        m.W(0x400C, m.At(0x4900).ToInt32()); // StageManager*
         m.W(0x4300, m.At(0x2200).ToInt32()); // outDesc vtable[0]
         m.W(0x4310, m.At(0x4300).ToInt32()); // outDesc->vtable
 
@@ -280,6 +282,25 @@ internal static partial class NativeFragmentTests
         // RoomData at 0x4800: localBackendId (u16 at +0x24) = 1.
         Marshal.WriteInt16(m.At(0x4800 + 0x24), 1);
 
+        // StageManager at 0x4900: default active stage = "Game" (inline std::string at +0x6C).
+        void SetStage(string name, bool forceHeap = false)
+        {
+            if (!forceHeap)
+            {
+                WriteMsvc9String(0x4900 + 0x6C, name);
+                return;
+            }
+            byte[] ascii = Encoding.ASCII.GetBytes(name);
+            int dst = heapCursor;
+            heapCursor += ((ascii.Length + 1 + 15) & ~15);
+            m.Put(dst, ascii);
+            Marshal.WriteByte(m.At(dst + ascii.Length), 0);
+            m.W(0x4900 + 0x6C + 0x04, m.At(dst).ToInt32());
+            m.W(0x4900 + 0x6C + 0x14, ascii.Length);
+            m.W(0x4900 + 0x6C + 0x18, 31);
+        }
+        SetStage("Game");
+
         m.Execute();
         var outfit = m.Function<Outfit>(0x3000);
 
@@ -377,5 +398,29 @@ internal static partial class NativeFragmentTests
         // Single slot failure in outDesc->vtable[0] still emits all 9 slots and returns 0 (matches 0x413F11).
         Capture(1, 1, 1, out r, failSlot: 4);
         check(r == 0 && m.R(0x4340) == 9, "partial slot failure returns false after visiting all 9 slots");
+
+        // StageManager gate: non-"Game" UI stages MUST fall through to shipped 0x413F11 preview
+        // even when localBackendId=1 and nArmyTeam=1/2 (exact post-match 0x413EF6 -> 0x1005E390 -> 0x100ADB00 path!).
+        foreach (string uiStage in new[] { "Lobby", "WaitingRoom", "PvEWaitingRoom", "Shop", "Inventory", "InfoCenter", "GashaShop", "ClanWaitingRoom", "Game2", "" })
+        {
+            SetStage(uiStage);
+            Capture(0, 0, 1, out r);
+            check(r == 1 && m.R(0x4020) == 1 && m.R(0x4340) == 0,
+                "post-match UI preview in stage '" + uiStage + "' (MEC) falls through to 0x413F11 instead of hijacking");
+            Capture(0, 0, 2, out r);
+            check(r == 1 && m.R(0x4020) == 1 && m.R(0x4340) == 0,
+                "post-match UI preview in stage '" + uiStage + "' (US) falls through to 0x413F11 instead of hijacking");
+        }
+        // Heap-allocated "Game" string (_Myres >= 16, e.g. after transitioning from a >=16-char stage name) still resolves in-game!
+        SetStage("Game", forceHeap: true);
+        string[] heapGameUsa = Capture(0, 2, 2, out r);
+        check(r == 1 && m.R(0x4020) == 0 && heapGameUsa[1] == "com_bd_tiger" && heapGameUsa[3] == "hd_s",
+            "heap-allocated StageManager 'Game' string still resolves per-class in-game wardrobe");
+        // Null StageManager pointer fails safely to 0x413F11 preview.
+        m.W(0x400C, 0);
+        Capture(0, 1, 1, out r);
+        check(r == 1 && m.R(0x4020) == 1 && m.R(0x4340) == 0, "null StageManager pointer falls through safely to 0x413F11");
+        m.W(0x400C, m.At(0x4900).ToInt32());
+        SetStage("Game");
     }
 }

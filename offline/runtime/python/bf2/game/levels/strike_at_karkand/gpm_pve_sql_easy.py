@@ -111,6 +111,47 @@ def printIndent(text):
   
 def init():
   # events hook
+  global g_step, g_controlPoints, g_team, g_enemyTeam, g_firstSpawn, g_deathCount
+  global activeMissions, g_repairObject, g_allObjectSpawners, g_allSpawnPoints, g_allMissionPoints
+  global g_localPlayer, g_rootFrame
+  global g_ourForceID0, g_ourForceID1, g_ourForceID2
+  global g_rusTankID1, g_rusTankID2, g_rusHeliID1, g_rusHeliID2, g_rusJetID, g_US_APC_First_Seat
+  global g_US_APC, g_US_AAV, g_US_TANK
+  global g_player, g_squadLeaderBotID, g_botID0, g_botID1, g_botID2, g_botID3, g_botID4, g_botID5, g_botID6
+  g_step = 0
+  g_controlPoints = []
+  g_team = 2
+  g_enemyTeam = 1
+  g_firstSpawn = 1
+  g_deathCount = 0
+  activeMissions = []
+  g_repairObject = None
+  g_allObjectSpawners = []
+  g_allSpawnPoints = []
+  g_allMissionPoints = []
+  g_localPlayer = None
+  g_rootFrame = None
+  g_ourForceID0 = -1
+  g_ourForceID1 = -1
+  g_ourForceID2 = -1
+  g_rusTankID1 = -1
+  g_rusTankID2 = -1
+  g_rusHeliID1 = -1
+  g_rusHeliID2 = -1
+  g_rusJetID = -1
+  g_US_APC_First_Seat = -1
+  g_US_APC = None
+  g_US_AAV = None
+  g_US_TANK = None
+  g_player = None
+  g_squadLeaderBotID = -1
+  g_botID0 = -1
+  g_botID1 = -1
+  g_botID2 = -1
+  g_botID3 = -1
+  g_botID4 = -1
+  g_botID5 = -1
+  g_botID6 = -1
   if g_debug: print "gpm_pve_sql_easy init()"
   host.registerGameStatusHandler(onGameStatusChanged)
   host.sh_setEnableCommander(1)
@@ -160,6 +201,19 @@ def deinit():
   
   if g_debug: print "gpm_pve_sql_easy.py uninitialized"
 
+def _ensureTrainingLocalTeam():
+  global g_team, g_enemyTeam, g_localPlayer, g_player
+  for p in bf2.playerManager.getPlayers():
+    if g_localPlayer == None or not p.isAIPlayer():
+      g_localPlayer = p
+      if not p.isAIPlayer():
+        g_player = p
+        break
+  if g_localPlayer != None and g_localPlayer.getTeam() != 2:
+    g_localPlayer.setTeam(2)
+  g_team = 2
+  g_enemyTeam = 1
+
 def onGameStatusChanged(status):
   global g_controlPoints
   global g_team
@@ -189,18 +243,7 @@ def onGameStatusChanged(status):
       else:
         cp.flagPosition = Bottom
 
-    for p in bf2.playerManager.getPlayers():
-      if g_localPlayer == None or not p.isAIPlayer():
-        g_team = p.getTeam()
-        g_localPlayer = p
-        if not p.isAIPlayer():
-          break
-
-    if g_team == 1:
-      g_enemyTeam = 2
-    else:
-      g_team = 2
-      g_enemyTeam = 1
+    _ensureTrainingLocalTeam()
       
     host.registerHandler('ControlPointChangedOwner', onCPStatusChange)
     host.registerHandler('TicketLimitReached', onTicketLimitReached)
@@ -252,6 +295,7 @@ def onGameStatusChanged(status):
     #if g_debug: print "Execute( gameLogic.useTicketRule 0 )"
     #host.console_run( "gameLogic.useTicketRule 0" )
     host.console_run( "aiSettings.setAutoSpawnBots 0" )
+    _ensureTrainingLocalTeam()
     print str(g_squadLeaderBotID)
 
   else:
@@ -742,9 +786,15 @@ def onMissionPlayerRevived(victim, attacker):
 def onPlayerSpawn(player, vehicle):
   global g_firstSpawn
   global g_team
+  global g_localPlayer, g_player
 
   if g_debug: print "onPlayerSpawn"
   player.killed = False
+  if not player.isAIPlayer():
+    if g_localPlayer == None:
+      g_localPlayer = player
+    if g_player == None:
+      g_player = player
 
   rootVehicle = bf2.objectManager.getRootParent(player.getVehicle())
 
@@ -1096,7 +1146,7 @@ class Round_Mission(Mission):
 
   def onPlayerSpawn(self, player, vehicle):
     global g_player
-    if player.index == 1:
+    if player.index == 1 or not player.isAIPlayer():
       # if player is respawned, update player's global variable.
       g_player = player
 

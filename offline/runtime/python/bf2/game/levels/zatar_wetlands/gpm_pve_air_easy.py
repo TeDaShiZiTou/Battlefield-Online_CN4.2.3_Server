@@ -38,6 +38,19 @@ g_messageTimer = None
 
 def init():
 	# events hook
+	global g_step, g_controlPoints, g_heliID, g_team, g_enemyTeam
+	global g_firstEnter, g_deathCount, g_firstSpawn, g_messageTimer
+	if g_messageTimer is not None:
+		g_messageTimer.destroy()
+		g_messageTimer = None
+	g_step = 0
+	g_controlPoints = []
+	g_heliID = 0
+	g_team = 2
+	g_enemyTeam = 1
+	g_firstEnter = 1
+	g_deathCount = 0
+	g_firstSpawn = 1
 	if g_debug: print "gpm_pve_air_easy init()"
 	host.registerGameStatusHandler(onGameStatusChanged)
 	if host.sgl_getIsAIGame() == 1:
@@ -78,6 +91,16 @@ def deinit():
 
 
 
+def _ensureTrainingLocalTeam():
+	global g_team, g_enemyTeam
+	for p in bf2.playerManager.getPlayers():
+		if not p.isAIPlayer():
+			if p.getTeam() != 2:
+				p.setTeam(2)
+			break
+	g_team = 2
+	g_enemyTeam = 1
+
 def onGameStatusChanged(status):
 
 	global g_controlPoints
@@ -103,16 +126,7 @@ def onGameStatusChanged(status):
 			else:
 				obj.flagPosition = Bottom
 
-		for p in bf2.playerManager.getPlayers():
-			g_team = p.getTeam()
-			if not p.isAIPlayer():
-				break
-
-		if g_team == 1:
-			g_enemyTeam = 2
-		else:
-			g_team = 2
-			g_enemyTeam = 1
+		_ensureTrainingLocalTeam()
 			
 		disableAllCP()
 
@@ -143,6 +157,7 @@ def onGameStatusChanged(status):
 		host.console_run( "gameLogic.useTicketRule 0" )
 		if g_debug: print "Execute( aiSettings.setAutoSpawnBots 0 )"
 		host.console_run( "aiSettings.setAutoSpawnBots 0" )
+		_ensureTrainingLocalTeam()
 
 	else:
 		bf2.triggerManager.destroyAllTriggers()

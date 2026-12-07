@@ -5,7 +5,10 @@ namespace BfoOffline;
 // Verified against BFOClient.exe (ImageBase 0x400000, IMAGE_FILE_RELOCS_STRIPPED),
 // BFO.MainDLL.dll, and full-live.dmp:
 //
-//   BFO.MainDLL.dll has three callers of GameStage::vtable[5](backendId, kitId, CostumeDesc*):
+//   BFO.MainDLL.dll has four callers of GameStage::vtable[5](backendId, kitId, CostumeDesc*):
+//     - 0x1005E390 -> 0x100ADB00 (invoked synchronously from BFOClient.exe 0x00413EF6
+//       for EVERY lobby/waiting-room/shop/warehouse 3D preview refresh): passes
+//       backendId = 0, kitId = 0, and a static CostumeDesc* (0x10C2029C).
 //     - 0x1036DF59 (GameServer::createLocalPlayer -> 0x1036DF10): runs for the local
 //       listen-server host in both local PvP and Training, looping kitId = 0..6 and
 //       passing backendId = 0 (Player::getBackendId() at [player+0x52C] is 0 on the
@@ -23,14 +26,19 @@ namespace BfoOffline;
 //   across both factions via Soldier::applyCostume at 0x104D88E0 -> 0x104D8D58)
 //   and lost per-class warehouse cosmetics.
 //
-//   Lobby/warehouse/shop 3D previews never call 0x478CB1 or 0x413F11 (they call
-//   0x413FA0 / 0x4140C9 -> 0x413EF6). Checking:
-//     kitId < 7 && localBackendId != 0 && (backendId == 0 || backendId == localBackendId)
+//   Because lobby/waiting-room/shop/warehouse 3D previews ALSO hit 0x478CB1 with
+//   (backendId=0, kitId=0) via 0x413EF6 -> 0x1005E390 -> 0x100ADB00, and because
+//   RoomData->localBackendId and UserInfo->nArmyTeam stay non-zero after the first
+//   match, we MUST gate on BFOClient.exe's StageManager ([0x8316EC]) current stage
+//   name std::string at +0x6C (updated at 0x41EFF6 BEFORE both OnExit and OnEnter).
+//   Checking:
+//     kitId < 7 && StageManager->m_strCurrentStage == "Game"
+//     && localBackendId != 0 && (backendId == 0 || backendId == localBackendId)
 //     && (nArmyTeam == 1 || nArmyTeam == 2)
-//   resolves both the local listen-server host (backendId == 0) and any local
-//   client callback (backendId == localBackendId) from the active PvP army and
-//   saved per-class wardrobe, while keeping remote peers, unset nArmyTeam (e.g.
-//   initial Training entry), and out-of-range kits on the shipped 0x413F11 path.
+//   resolves the local player inside an active match ("Game" stage) from the active
+//   army and saved per-class wardrobe, while keeping ALL UI 3D previews (Lobby,
+//   WaitingRoom, PvEWaitingRoom, Shop, Inventory, InfoCenter, GashaShop), remote
+//   peers, unset nArmyTeam, and out-of-range kits on the shipped 0x413F11 path.
 //
 // For the PvP local human, the helper in .oflocal+0x900 (RVA 0x7D0900, 0x700 B):
 //   1. Reads UserInfo->nArmyTeam ([0x83CE9C]+0xD4): 1 = MEC (+0x104), 2 = US (+0x7E8).
@@ -53,6 +61,7 @@ internal static class ClothingPatch
     internal const uint RoomDataGlobalVa = 0x83CEA0;      // [RoomData+0x24] u16 localBackendId
     internal const uint UserInfoGlobalVa = 0x83CE9C;      // +0x0C charId, +0xD4 nArmyTeam, +0x54C charinfo vec
     internal const uint AppearanceGlobalVa = 0x831700;    // +0x104 MEC defaults, +0x7E8 US defaults
+    internal const uint StageManagerGlobalVa = 0x8316EC;  // +0x6C std::string m_strCurrentStage (updated at 0x41EFF6)
     internal const uint FindItemInfoVa = 0x4385EB;        // __stdcall ItemInfo*(uint32 itemCode)
     internal const uint PreviewFillVa = 0x413F11;         // __thiscall bool(CostumeDesc*)
 
@@ -65,7 +74,8 @@ internal static class ClothingPatch
         uint userInfoVa = UserInfoGlobalVa,
         uint appearVa = AppearanceGlobalVa,
         uint findItemVa = FindItemInfoVa,
-        uint previewFillVa = PreviewFillVa)
+        uint previewFillVa = PreviewFillVa,
+        uint stageMgrVa = StageManagerGlobalVa)
     {
         var code = new List<byte>(512);
         var labels = new Dictionary<string, int>();
@@ -107,6 +117,29 @@ internal static class ClothingPatch
         Mark("check_local");
         Emit(0x83, 0x7D, 0x0C, 0x07);                           // cmp dword ptr [ebp+0x0C],7 (kitId)
         Jcc(0x83, "fallback_preview");                          // jae fallback_preview
+
+        // Gate strictly on StageManager->m_strCurrentStage ([0x8316EC]+0x6C) == "Game".
+        // Updated at 0x41EFF6 before OnExit/OnEnter, so Lobby/WaitingRoom/Shop/Inventory
+        // 3D previews (which call 0x413EF6 -> 0x1005E390 -> 0x100ADB00 -> 0x478CB1(0,0))
+        // always fall through to the preview buffer (0x413F11).
+        Emit(0xA1); EmitU32(stageMgrVa);                        // mov eax,[stageMgrVa]
+        Emit(0x3D, 0x00, 0x00, 0x01, 0x00);                     // cmp eax,0x10000
+        Jcc(0x82, "fallback_preview");                          // jb fallback_preview
+        Emit(0x83, 0xB8, 0x80, 0x00, 0x00, 0x00, 0x04);         // cmp dword ptr [eax+0x80],4 (_Mysize)
+        Jcc(0x85, "fallback_preview");                          // jne fallback_preview
+        Emit(0x83, 0xB8, 0x84, 0x00, 0x00, 0x00, 0x10);         // cmp dword ptr [eax+0x84],0x10 (_Myres)
+        Jcc(0x82, "stage_inline");                              // jb stage_inline
+        Emit(0x8B, 0x50, 0x70);                                 // mov edx,[eax+0x70] (heap _Ptr)
+        Emit(0x81, 0xFA, 0x00, 0x00, 0x01, 0x00);               // cmp edx,0x10000
+        Jcc(0x82, "fallback_preview");                          // jb fallback_preview
+        Jmp("stage_cmp");
+
+        Mark("stage_inline");
+        Emit(0x8D, 0x50, 0x70);                                 // lea edx,[eax+0x70] (inline _Buf)
+
+        Mark("stage_cmp");
+        Emit(0x81, 0x3A, 0x47, 0x61, 0x6D, 0x65);               // cmp dword ptr [edx],"Game"
+        Jcc(0x85, "fallback_preview");                          // jne fallback_preview
 
         Emit(0x8B, 0x15); EmitU32(roomDataVa);                  // mov edx,[roomDataVa]
         Emit(0x81, 0xFA, 0x00, 0x00, 0x01, 0x00);               // cmp edx,0x10000

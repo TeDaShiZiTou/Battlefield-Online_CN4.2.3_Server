@@ -104,13 +104,13 @@ internal static partial class SelfTests
             Require(returned[0].Kind == Id("packet_res_wait_stage") && returned.Any(p => p.Kind == Id("packet_res_update_myinfo")),
                 "returning to waiting room after match did not push packet_res_update_myinfo");
 
-            // Switch to US (Army 2), return to lobby, create Training room -> resets army to 1 (MEC) for Training.
-            Send("packet_req_set_army", Bytes(2));
+            // Switch to MEC (Army 1), return to lobby, create Training room -> sets army to 2 (US) for Training.
+            Send("packet_req_set_army", Bytes(1));
             Send("packet_req_switch_to_lobby", []);
             var trainingCreated = Send("packet_req_create_room", Join(Wide("训练"), Bytes(1, 0, 0, 0, 0, 1, 0, 1, 0, 0), Wide(""), U16(0), U16(3600), Bytes(1, 1)));
             var trainingArmy = trainingCreated.Single(p => p.Kind == Id("packet_res_set_army"));
-            Require(trainingArmy.Payload.SequenceEqual(Join(Bytes(0), U32(player.Id), Bytes(1, 0))),
-                "training room creation did not reset stale US army to Team 1");
+            Require(trainingArmy.Payload.SequenceEqual(Join(Bytes(0), U32(player.Id), Bytes(2, 0))),
+                "training room creation did not assign Team 2 (US) for training spawn points");
             Send("packet_req_switch_to_lobby", []);
 
             // Blocking UI modal requests: room list, user list, refresh, infocenter + mail/friend/clanmatch_open.

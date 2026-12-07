@@ -156,10 +156,15 @@ internal sealed partial class LobbySession
     {
         if (CurrentRoom.Settings[2] == 0)
         {
-            // Reset client UserInfo+0xD4 to Team 1 (MEC) for Training so a prior
-            // US (Team 2) PvP match cannot leak Team 2 clothing into Training.
-            CurrentRoom.Army = 1;
-            Send("packet_res_set_army", Join(Bytes(0), U32(Player.Id), Bytes(1, 0)));
+            // All 11 Training maps (break_through, gulf_of_oman, strike_at_karkand,
+            // zatar_wetlands) assign the human trainee to Team 2 (US): start
+            // ControlPoints/SpawnPoints use ObjectTemplate.team 2, kits use us_tut_*,
+            // and BFO.MainDLL.dll 0x10366762 defaults unset backendId=1 to (1&1)+1 = 2.
+            // Explicitly set Team 2 here so a prior Team 1 (MEC) PvP match cannot
+            // strand the trainee on Team 1 with zero active spawn points.
+            CurrentRoom.Army = 2;
+            Send("packet_res_set_army", Join(Bytes(0), U32(Player.Id), Bytes(2, 0)));
+            log(new { @event = "local_training_army_assigned", army = 2, room_id = CurrentRoom.Id });
             return;
         }
         // Native 0x4976DE includes the local row using UserInfo+212. Team 0
