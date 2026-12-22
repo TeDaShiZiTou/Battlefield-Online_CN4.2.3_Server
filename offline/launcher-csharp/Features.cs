@@ -36,6 +36,12 @@ internal sealed record Features
     [JsonPropertyName("version")] public int Version { get; init; } = 1;
     [JsonPropertyName("disable_vsync")] public bool DisableVsync { get; init; }
     [JsonPropertyName("disable_mouse_smoothing")] public bool DisableMouseSmoothing { get; init; }
+    [JsonPropertyName("enable_vulkan")] public bool EnableVulkan { get; init; }
+    [JsonPropertyName("enable_performance_mode")] public bool EnablePerformanceMode { get; init; }
+    [JsonPropertyName("network_mode")] public string NetworkMode { get; init; } = LanNetwork.ModeOffline;
+    [JsonPropertyName("lan_host_ip")] public string LanHostIp { get; init; } = "";
+    [JsonPropertyName("lan_lobby_port")] public int LanLobbyPort { get; init; } = LanNetwork.DefaultLobbyPort;
+    [JsonPropertyName("lan_game_port")] public int LanGamePort { get; init; } = LanNetwork.DefaultGamePort;
     public static Features Load(string root)
     {
         string path = Path.Combine(root, "launcher-settings.json");
@@ -156,15 +162,50 @@ internal static class NativeFeatures
     public static void Apply(string root, Features features)
     {
         var plans = Prepare(root, features);
+        var rendPlanIdx = plans.FindIndex(p => Path.GetFileName(p.Path).Equals("BFO.RendDX9.dll", StringComparison.OrdinalIgnoreCase));
+        byte[] rendAfter = rendPlanIdx >= 0 ? SkinnedMeshAlphaTestPatch.Patch(plans[rendPlanIdx].After, true) : [];
+        if (rendPlanIdx >= 0) plans[rendPlanIdx] = plans[rendPlanIdx] with { After = rendAfter };
+        var mainPlanIdx = plans.FindIndex(p => Path.GetFileName(p.Path).Equals("BFO.MainDLL.dll", StringComparison.OrdinalIgnoreCase));
+        byte[] mainAfter = mainPlanIdx >= 0 ? FullsetCostumePatch.Patch(plans[mainPlanIdx].After, true) : [];
+        if (mainPlanIdx >= 0) mainAfter = StabilityPatch.Patch(mainAfter, true);
+        if (mainPlanIdx >= 0) mainAfter = FemaleVoicePatch.PatchMainDll(mainAfter, true);
+        if (mainPlanIdx >= 0) mainAfter = SquadAutoLeaderPatch.Patch(mainAfter, true);
+        if (mainPlanIdx >= 0) plans[mainPlanIdx] = plans[mainPlanIdx] with { After = mainAfter };
         string clientPath = Path.Combine(root, "runtime", "BFOClient.exe");
         var clientMemory = LargeAddressAwarePatch.Prepare(clientPath);
-        byte[] clientAfter = ClientUiCleanupPatch.Patch(clientMemory.After, true);
-        var clientUi = new ClientUiCleanupPlan(clientMemory.Path, clientMemory.Before, clientAfter, ClientUiCleanupPatch.IsInstalled(clientMemory.Before), ClientUiCleanupPatch.IsInstalled(clientAfter));
+        byte[] clientUiAfter = ClientUiCleanupPatch.Patch(clientMemory.After, true);
+        var clientUi = new ClientUiCleanupPlan(clientMemory.Path, clientMemory.Before, clientUiAfter, ClientUiCleanupPatch.IsInstalled(clientMemory.Before), ClientUiCleanupPatch.IsInstalled(clientUiAfter));
+        byte[] clientAfter = EorBoardPatch.Patch(clientUiAfter, true);
+        var eorGuard = new EorBoardGuardPlan(clientMemory.Path, clientUiAfter, clientAfter, EorBoardPatch.IsInstalled(clientUiAfter), EorBoardPatch.IsInstalled(clientAfter));
+        byte[] clientEquipAfter = FullsetEquipPatch.Patch(clientAfter, true);
+        string shaderPath = Path.Combine(root, "runtime", "mods", "bfo", "shaders.vfs");
+        byte[] shaderBefore = File.ReadAllBytes(shaderPath);
+        byte[] shaderAfter = SkinnedMeshShaderPatch.Patch(shaderBefore, true);
+        string costumesPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "costumes.vfs");
+        byte[] costumesBefore = File.ReadAllBytes(costumesPath);
+        byte[] costumesAfter = CostumeAlphaMaskPatch.Patch(costumesBefore);
+        string vehiclesPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "vehicles.vfs");
+        string commonPath = Path.Combine(root, "runtime", "mods", "bfo", "common.vfs");
+        string soldiersPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "soldiers.vfs");
+        string settingsPath = Path.Combine(root, "runtime", "mods", "bfo", "settings.vfs");
+        string aiPath = Path.Combine(root, "runtime", "mods", "bfo", "ai.vfs");
+        byte[] commonBefore = File.ReadAllBytes(commonPath);
+        byte[] commonAfter = FemaleVoicePatch.IsAssetsInstalled(commonBefore) ? commonBefore : FemaleVoicePatch.PatchCommonVfs(commonBefore, File.ReadAllBytes(soldiersPath));
+        byte[] settingsBefore = File.ReadAllBytes(settingsPath);
+        byte[] settingsAfter = BotPerfPatch.PatchSettingsVfs(settingsBefore, true);
+        byte[] aiBefore = File.ReadAllBytes(aiPath);
+        byte[] aiAfter = BotPerfPatch.PatchAiVfs(aiBefore, true);
         var updates = plans.Select(p => (p.Path, p.Before, p.After))
-            .Append((clientMemory.Path, clientMemory.Before, After: clientAfter)).ToArray();
+            .Append((clientMemory.Path, clientMemory.Before, After: clientEquipAfter))
+            .Append((Path: shaderPath, Before: shaderBefore, After: shaderAfter))
+            .Append((Path: costumesPath, Before: costumesBefore, After: costumesAfter))
+            .Append((Path: commonPath, Before: commonBefore, After: commonAfter))
+            .Append((Path: settingsPath, Before: settingsBefore, After: settingsAfter))
+            .Append((Path: aiPath, Before: aiBefore, After: aiAfter)).ToArray();
         var applied = new List<(string Path, byte[] Before)>();
         try
         {
+            bool shaderChanged = !shaderBefore.SequenceEqual(shaderAfter);
             foreach (var update in updates)
             {
                 if (update.Before.SequenceEqual(update.After)) continue;
@@ -173,7 +214,15 @@ internal static class NativeFeatures
                 else if (!File.ReadAllBytes(backup).SequenceEqual(update.Before)) throw new IOException("运行库备份校验失败。");
                 Atomic.Write(update.Path, update.After); applied.Add((update.Path, update.Before));
             }
-            Atomic.Json(Path.Combine(root, "evidence", "launcher-features-applied.json"), new { settings = features, runtime_verified = false, implementation = "C#", files = Describe(plans), client_memory = LargeAddressAwarePatch.Describe(clientMemory), client_ui_cleanup = ClientUiCleanupPatch.Describe(clientUi) });
+            if (TankHudPatch.CheckState(vehiclesPath).AnyInstalled) TankHudPatch.Install(root, false);
+            int clearedShaderCache = SkinnedMeshShaderPatch.ClearStaleShaderCache(root, shaderPath, force: shaderChanged);
+            object? smAlphaTestDesc = rendPlanIdx >= 0 ? SkinnedMeshAlphaTestPatch.Describe(rendAfter) : null;
+            object? fullsetDesc = mainPlanIdx >= 0 ? FullsetCostumePatch.Describe(mainAfter) : null;
+            object? stabilityDesc = mainPlanIdx >= 0 ? StabilityPatch.Describe(mainAfter) : null;
+            object? femVoiceDesc = mainPlanIdx >= 0 ? FemaleVoicePatch.Describe(mainAfter, commonAfter) : null;
+            object? squadLeaderDesc = mainPlanIdx >= 0 ? SquadAutoLeaderPatch.Describe(mainAfter) : null;
+            object botPerfDesc = BotPerfPatch.Describe(settingsAfter, aiAfter);
+            Atomic.Json(Path.Combine(root, "evidence", "launcher-features-applied.json"), new { settings = features, runtime_verified = false, implementation = "C#", files = Describe(plans), sm_alpha_test_fix = smAlphaTestDesc, fullset_costume_fix = fullsetDesc, fullset_equip_fix = FullsetEquipPatch.Describe(clientEquipAfter), skinned_mesh_shader_fix = SkinnedMeshShaderPatch.Describe(shaderAfter), cleared_shader_cache = clearedShaderCache, costume_alpha_mask_fix = CostumeAlphaMaskPatch.Describe(costumesAfter), tank_hud_fix = TankHudPatch.DescribeFile(vehiclesPath), stability_fix = stabilityDesc, female_voice_fix = femVoiceDesc, squad_auto_leader_fix = squadLeaderDesc, bot_perf_fix = botPerfDesc, client_memory = LargeAddressAwarePatch.Describe(clientMemory), client_ui_cleanup = ClientUiCleanupPatch.Describe(clientUi), eor_board_guard = EorBoardPatch.Describe(eorGuard), vulkan = VulkanMode.Describe(root, features.EnableVulkan) });
         }
         catch (Exception error)
         {

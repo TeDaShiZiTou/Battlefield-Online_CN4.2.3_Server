@@ -35,7 +35,7 @@ internal static partial class SelfTests
             Require(store.Wallet(old.Id)==new WalletBalance(0,0,0),"unsolicited legacy seed");
         });
         test("Free offers cover all listed products, free coupon denominations, hot flags and BP reward products", () => {
-            Require(store.Catalogue.Count==625 && store.Packages.Count==25,"coverage");
+            Require(store.Catalogue.Count==637 && store.Packages.Count==25,"coverage");
             Require(Inventory.HotItems.All(c=>store.Catalogue.ContainsKey(c) && Inventory.ShopShowType(c)==3),"hot flags");
             Require(store.Catalogue.Keys.Count(c=>Inventory.ShopShowType(c)==3)==5,"hot list");
             foreach (var row in store.Catalogue.Values) {
@@ -97,7 +97,7 @@ internal static partial class SelfTests
                 Require(result.Status is 0 or 4,"unavailable product "+row.Code);
                 if(!store.Packages.ContainsKey(row.Code)) Require(result.State.items.Any(i=>i.code==row.Code),"purchase missing inventory");
             }
-            Require(new Inventory(root,store.DbPath).ProfileFor(p.Account).State.items.Count==588,"catalogue reconnect coverage");
+            Require(new Inventory(root,store.DbPath).ProfileFor(p.Account).State.items.Count==600,"catalogue reconnect coverage");
         });
         test("Concurrent duplicate purchases charge exactly once", () => {
             var p=store.ProfileFor("shop-concurrent");var before=store.Wallet(p.Id);var offer=store.Offer(store.Catalogue[100040]);

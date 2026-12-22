@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -9,13 +10,17 @@ namespace BfoOffline;
 internal sealed class Room
 {
     public ushort Id = 1;
+    public uint ChannelId = 1;
     public uint Owner;
     public string Title = "";
     public byte[] Settings = new byte[10];
     public int[] Extra = new int[4];
     public string State = "waiting";
     public bool Ready;
+    public bool HasPassword;
+    public byte[]? PasswordHash;
     public byte Army, FirstClass;
+    public List<RoomMember> Members { get; } = [];
 }
 
 internal static class LobbyWire
@@ -54,22 +59,54 @@ internal static class LobbyWire
     // not a map's participant count. Map capacity (including BOTs) comes from
     // room.Settings[5] and is handled independently by BotConfiguration.
     public const uint LobbyServerCapacity = 64;
-    public static byte[] Servers() => Vector(Groups.Select(g => Join(Wide("测试服务器"), U32(0x7F000001), U16(4500), Wide(g.Key), U32(0), U32(g.Id), U32(0), U32(LobbyServerCapacity), Wide(""), Zero(12), Wide("本地离线大厅 · " + g.Title), U32(0))));
-    public static Room Create(byte[] payload, uint owner)
+    public static byte[] Servers(IPAddress? ip = null, int port = LanNetwork.DefaultLobbyPort)
+    {
+        uint addr = LanNetwork.ToU32HostOrder(ip ?? IPAddress.Loopback);
+        string tag = ip == null || IPAddress.IsLoopback(ip) ? "本地离线大厅 · " : "局域网联机大厅 · ";
+        return Vector(Groups.Select(g => Join(Wide("测试服务器"), U32(addr), U16(port), Wide(g.Key), U32(0), U32(g.Id), U32(0), U32(LobbyServerCapacity), Wide(""), Zero(12), Wide(tag + g.Title), U32(0))));
+    }
+    public static Room Create(byte[] payload, uint owner) => Create(payload, owner, out _);
+    public static Room Create(byte[] payload, uint owner, out string password)
     {
         var r = new Reader(payload);
         var room = new Room { Owner = owner, Title = r.Wide(), Settings = r.Take(10) };
-        r.Wide(); // Password is deliberately not retained or logged.
+        password = r.Wide(); // Only hashed by LobbyHub; never logged or stored in plaintext.
         room.Extra = [r.UShort(), r.UShort(), r.Byte(), r.Byte()]; r.Tail(); return room;
     }
     public static byte[] RoomInfo(Room room)
     {
         var s = room.Settings; var e = room.Extra;
         byte[] fields = new byte[15];
-        fields[1] = s[0]; fields[4] = s[1]; fields[5] = s[2]; fields[6] = s[3]; fields[7] = s[4]; fields[12] = s[5]; fields[13] = 1; fields[14] = s[6];
-        return Join(U16(room.Id), U32(room.Owner), Wide(room.Title), fields, U16(e[0]), U16(e[1]), Bytes(s[9], s[8]), Wide(""), Bytes((byte)e[2], 0), U32(0), Bytes((byte)e[3]), U32(0));
+        int memberCount = Math.Min(Math.Max(1, room.Members.Count), 255);
+        byte isPrivate = room.HasPassword ? (byte)1 : s[8];
+        fields[1] = s[0]; fields[4] = s[1]; fields[5] = s[2]; fields[6] = s[3]; fields[7] = s[4]; fields[12] = s[5]; fields[13] = (byte)memberCount; fields[14] = s[6];
+        return Join(U16(room.Id), U32(room.Owner), Wide(room.Title), fields, U16(e[0]), U16(e[1]), Bytes(s[9], isPrivate), Wide(""), Bytes((byte)e[2], 0), U32(0), Bytes((byte)e[3]), U32(0));
     }
-    public static byte[] Peers(Room room) => Join(U32(0), U32(room.Owner));
+    public static byte[] RoomList(IEnumerable<Room> rooms) => Vector(rooms.Select(RoomInfo));
+    // Native 0x4B71D7 (LobbyUser): u32 gsn, u32 0, u32 level, Wide nickname, u8 status, u64 0, u8 0.
+    // Native 0x58885D (packet_lobby_res_user_list): Vector<LobbyUser>, u16, u16.
+    public static byte[] LobbyUsers(IEnumerable<(uint Id, string Nickname, uint Level)> users) =>
+        Join(Vector(users.Select(u => Join(U32(u.Id), U32(0), U32(u.Level), Wide(u.Nickname), Bytes(0), U64(0), Bytes(0)))), U16(0), U16(0));
+    // Native 0x58E7B2: Vector<peerinfo>, u32 owner.
+    // Native 0x587DE5 (peerinfo): u32 profileId, u32 backendId, u32 level, u32 0,
+    //   Wide nickname, Wide "", u8 army, Wide "", u32 0, u32 0, u32 0,
+    //   u8 ready, u8 isOwner, Vector<(u32 ipHostOrder, u16 udpPort)>.
+    public static byte[] Peers(Room room, string? hostIp = null, int gamePort = LanNetwork.DefaultGamePort)
+    {
+        if (room.Members.Count == 0) return Join(U32(0), U32(room.Owner));
+        return Join(Vector(room.Members.Select(m =>
+        {
+            string rawIp = m.ProfileId == room.Owner && !string.IsNullOrWhiteSpace(hostIp) ? hostIp! : m.Ip;
+            IPAddress ip = LanNetwork.TryParseIPv4(rawIp, out var parsed) ? parsed : IPAddress.Loopback;
+            ushort port = m.UdpPort != 0 ? m.UdpPort : (ushort)gamePort;
+            byte isOwner = (byte)(m.ProfileId == room.Owner ? 1 : 0);
+            byte ready = (byte)(m.Ready || isOwner != 0 ? 1 : 0);
+            return Join(U32(m.ProfileId), U32(m.BackendId), U32(m.Level), U32(0),
+                Wide(m.Nickname), Wide(""), Bytes(m.Army), Wide(""),
+                U32(0), U32(0), U32(0), Bytes(ready, isOwner),
+                Vector([Join(U32(LanNetwork.ToU32HostOrder(ip)), U16(port))]));
+        })), U32(room.Owner));
+    }
     public static byte[] Change(Room room, byte[] payload)
     {
         var r = new Reader(payload); string title = r.Wide(); byte[] f = r.Take(9);
@@ -94,22 +131,80 @@ internal sealed partial class LobbySession
     private readonly Action<string> botConfig;
     private readonly Action<object> log;
     private readonly Func<ulong> serverTime;
+    private readonly LobbyHub? hub;
+    private readonly Func<byte[], CancellationToken, Task>? push;
+    private readonly IPAddress? localIp;
+    private readonly IPAddress? remoteIp;
+    private readonly object seqLock = new();
     private uint sequence = 1;
     private Profile? profile;
     private Room? room;
     private string active = "lobby";
     private List<byte[]> output = [];
+    private List<(LobbySession Session, byte[] Frame)> pendingBroadcasts = [];
     private readonly EnchantSession enchantSession = new();
     private string roundId = "";
     private byte[]? roundResult;
-    public LobbySession(Inventory inventory, Dictionary<uint, (long, uint)> handoffs, Action<string> botConfig, Action<object>? log = null, Func<ulong>? clock = null)
-    { inv = inventory; this.handoffs = handoffs; this.botConfig = botConfig; this.log = log ?? (_ => { }); serverTime = clock ?? (() => (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds()); playClock = clock ?? (() => (ulong)(Platform.TickCount64 / 1000)); }
+    private bool roundFinishPending;
+    private int roundFinishLateAcksRemaining;
+    private long roundFinishGraceUntilMs;
+    internal const int MaxLateRoundFinishAcks = 4;
+    internal const long LateRoundFinishGraceMs = 15_000;
+    private void ClearRoundFinishAllowance()
+    {
+        roundFinishPending = false;
+        roundFinishLateAcksRemaining = 0;
+        roundFinishGraceUntilMs = 0;
+    }
+    public LobbySession(Inventory inventory, Dictionary<uint, (long, uint)> handoffs, Action<string> botConfig, Action<object>? log = null, Func<ulong>? clock = null,
+        LobbyHub? hub = null, Func<byte[], CancellationToken, Task>? push = null, IPAddress? localIp = null, IPAddress? remoteIp = null)
+    {
+        inv = inventory; this.handoffs = handoffs; this.botConfig = botConfig; this.log = log ?? (_ => { });
+        serverTime = clock ?? (() => (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        playClock = clock ?? (() => (ulong)(Platform.TickCount64 / 1000));
+        this.hub = hub; this.push = push; this.localIp = localIp; this.remoteIp = remoteIp;
+    }
+    private uint NextSequence() { lock (seqLock) return sequence++; }
+    internal bool TryIdentity(out uint id, out string nickname, out uint level)
+    {
+        var p = Volatile.Read(ref profile);
+        if (p == null) { id = 0; nickname = ""; level = 0; return false; }
+        id = p.Id; nickname = p.Nickname; level = p.Level; return true;
+    }
+    internal IPAddress AdvertisedHostIp() => hub != null ? hub.ServerAddressFor(localIp, remoteIp) : IPAddress.Loopback;
+    internal byte[] BuildPush(string name, byte[] payload) => Encode(name, payload, NextSequence());
+    internal Task PushAsync(byte[] frame, CancellationToken stop) => push != null ? push(frame, stop) : Task.CompletedTask;
+    internal List<(LobbySession Session, byte[] Frame)> DrainBroadcasts()
+    {
+        var drained = pendingBroadcasts;
+        pendingBroadcasts = [];
+        return drained;
+    }
+    internal void MarkGameStarting(string sharedRoundId)
+    {
+        StopPlaytime();
+        LeaveCards();
+        active = "game";
+        roundId = sharedRoundId;
+        roundResult = null;
+        ClearRoundFinishAllowance();
+        roundFinishPending = true;
+    }
+    private bool IsLocalLoopback => remoteIp == null || IPAddress.IsLoopback(remoteIp);
     private Profile Player => profile ?? throw new InvalidDataException("request before local login");
     // pendingKind names the request in the "no room" error; without it a broken
     // handler somewhere in the chain is impossible to locate.
     private uint pendingKind;
+    internal object DiagnosticContext() => new
+    {
+        pending_kind = "0x" + pendingKind.ToString("x"),
+        active,
+        map_id = room == null ? (byte?)null : room.Settings[0],
+        mode = room == null ? (byte?)null : room.Settings[1],
+        room_state = room?.State,
+    };
     private Room CurrentRoom => room ?? throw new InvalidDataException("request outside room (kind 0x" + pendingKind.ToString("x") + ")");
-    private void Send(string name, byte[] payload) => output.Add(Encode(name, payload, sequence++));
+    private void Send(string name, byte[] payload) => output.Add(Encode(name, payload, NextSequence()));
     private void Enter(int service) => Send("packet_enter_service", Join(U32(Player.Id), U32(service)));
     private void SendWarehouseInventory()
     {
@@ -127,7 +222,11 @@ internal sealed partial class LobbySession
         ConditionPacket();
         log(new { @event = "local_profile_pushed", reason, profile_id = Player.Id, level = Player.Level, experience = Player.Experience, bp = Player.GameMoney });
     }
-    private void ResetBots() => botConfig(BotConfiguration(null));
+    private void ResetBots()
+    {
+        if (hub == null || !hub.IsLanHost || IsLocalLoopback)
+            botConfig(BotConfiguration(null));
+    }
     internal static byte ResolveFirstWeaponClass(Profile profile, Inventory inventory, byte requested, byte army)
     {
         bool HasCompatiblePrimary(Equipment kit)
@@ -174,13 +273,17 @@ internal sealed partial class LobbySession
         // Client army numbering matches engine teams: 1 = 联邦 (MEC),
         // 2 = 龙帝国 (US).
         if (CurrentRoom.Army is not (1 or 2)) CurrentRoom.Army = 1;
-        Send("packet_res_set_army", Join(Bytes(0), U32(Player.Id), Bytes(CurrentRoom.Army, 0)));
-        log(new { @event = "local_army_assigned", army = CurrentRoom.Army, room_id = CurrentRoom.Id });
-        Send("packet_gs_peerinfo_list", LobbyWire.Peers(CurrentRoom)); Send("packet_res_activate_start_button", Bytes(1));
+        byte selfArmy = hub != null ? hub.MemberArmy(CurrentRoom, Player.Id, CurrentRoom.Army) : CurrentRoom.Army;
+        Send("packet_res_set_army", Join(Bytes(0), U32(Player.Id), Bytes(selfArmy, 0)));
+        log(new { @event = "local_army_assigned", army = selfArmy, room_id = CurrentRoom.Id });
+        byte[] peers = hub != null ? hub.SnapshotPeers(CurrentRoom, AdvertisedHostIp().ToString()) : LobbyWire.Peers(CurrentRoom);
+        Send("packet_gs_peerinfo_list", peers);
+        if (CurrentRoom.Owner == Player.Id) Send("packet_res_activate_start_button", Bytes(1));
     }
     public byte[] Handle(Packet request)
     {
         output = [];
+        pendingBroadcasts = [];
         DrainLocalWallet();
         pendingKind = request.Kind;
         var p = request.Payload;
@@ -191,9 +294,21 @@ internal sealed partial class LobbySession
             CloseLocalWallet();
             StopPlaytime();
             LeaveCards();
-            enchantSession.Remaining = 0; roundId = ""; roundResult = null; room = null; active = "lobby";
-            string account = new Reader(p).Wide(); profile = inv.ProfileFor(account, promptForNew: true);
-            if (!profile.NeedsNickname) OpenLocalWallet();
+            enchantSession.Remaining = 0; roundId = ""; roundResult = null; ClearRoundFinishAllowance(); room = null; active = "lobby";
+            if (hub != null && hub.IsLanHost && profile != null)
+            {
+                hub.Unregister(profile.Id, this, out var left);
+                pendingBroadcasts.AddRange(left);
+            }
+            string account = new Reader(p).Wide();
+            var nextProfile = inv.ProfileFor(account, promptForNew: true);
+            if (hub != null && hub.IsLanHost && !hub.TryRegisterLogin(nextProfile.Id, this))
+            {
+                log(new { @event = "duplicate_login_rejected", profile_id = nextProfile.Id });
+                throw new InvalidDataException("该账号已在线，请每位玩家使用不同账号登录。");
+            }
+            profile = nextProfile;
+            if (!profile.NeedsNickname && IsLocalLoopback) OpenLocalWallet();
             inv.RecoverCards(profile.Id); RefreshEconomy();
             economyDirty = false; progressionDirty = false;
             Send("packet_res_iteminfo", inv.CataloguePayload(false)); Send("packet_login_result", LobbyWire.Login(profile, inv, serverTime(), inv.ClaimTutorialPrompt(profile)));
@@ -216,36 +331,85 @@ internal sealed partial class LobbySession
             Send("packet_res_register_user", Join(Wide(name), U32(Player.Id), Bytes(status)));
             if (status == 0)
             {
-                OpenLocalWallet();
+                if (IsLocalLoopback) OpenLocalWallet();
                 Send("packet_res_iteminfo", inv.CataloguePayload(false));
                 Send("packet_login_result", LobbyWire.Login(Player, inv, serverTime(), inv.ClaimTutorialPrompt(Player)));
                 Send("packet_res_pmangcash", Inventory.CashPayload(Player.Cash));
                 log(new { @event = "local_character_created", profile_id = Player.Id });
             }
         }
-        else if (Is("packet_req_server_list")) { LobbyWire.Size(p, 4); Send("packet_res_server_list", LobbyWire.Servers()); }
+        else if (Is("packet_req_server_list"))
+        {
+            LobbyWire.Size(p, 4);
+            var advertised = hub != null ? hub.ServerAddressFor(localIp, remoteIp) : IPAddress.Loopback;
+            int port = hub?.LobbyPort ?? LanNetwork.DefaultLobbyPort;
+            Send("packet_res_server_list", LobbyWire.Servers(advertised, port));
+        }
         else if (Is("packet_req_quick_join"))
         {
             _ = Player; LobbyWire.Size(p, 5, 9);
-            // Native 0x574779 reads exactly two bytes. Status 6 reaches the
-            // original "没有待机房 / 可以直接建立新房间" dialog at 0x536D4B.
-            // A local single-player session has no remote rooms to join.
-            Send("packet_res_join_room", Bytes(6, 0));
-            log(new { @event = "quick_join_no_room", status = 6 });
+            if (hub != null && hub.IsLanHost)
+            {
+                var (status, joined, notify) = hub.JoinRoom(0, null, this, Player, remoteIp ?? IPAddress.Loopback);
+                pendingBroadcasts.AddRange(notify);
+                Send("packet_res_join_room", Bytes(status, 0));
+                if (status == 0 && joined != null)
+                {
+                    StopPlaytime(); LeaveCards(); ClearRoundFinishAllowance(); room = joined; active = "room";
+                    Send("packet_gs_res_room_info", LobbyWire.RoomInfo(joined));
+                    PeersAndStart();
+                    log(new { @event = "lan_quick_join_ok", room_id = joined.Id, profile_id = Player.Id });
+                }
+                else log(new { @event = "quick_join_no_room", status });
+            }
+            else
+            {
+                // Native 0x574779 reads exactly two bytes. Status 6 reaches the
+                // original "没有待机房 / 可以直接建立新房间" dialog at 0x536D4B.
+                // A local single-player session has no remote rooms to join.
+                Send("packet_res_join_room", Bytes(6, 0));
+                log(new { @event = "quick_join_no_room", status = 6 });
+            }
+        }
+        else if (Is("packet_req_join_room"))
+        {
+            // Native 0x57562F: u32 roomId, Wide password, optional 4B tail.
+            var r = new Reader(p); uint targetRoom = r.UInt(); string password = r.Wide(); r.Tail();
+            if (hub != null && hub.IsLanHost)
+            {
+                var (status, joined, notify) = hub.JoinRoom(targetRoom, password, this, Player, remoteIp ?? IPAddress.Loopback);
+                pendingBroadcasts.AddRange(notify);
+                Send("packet_res_join_room", Bytes(status, 0));
+                if (status == 0 && joined != null)
+                {
+                    StopPlaytime(); LeaveCards(); ClearRoundFinishAllowance(); room = joined; active = "room";
+                    Send("packet_gs_res_room_info", LobbyWire.RoomInfo(joined));
+                    PeersAndStart();
+                    log(new { @event = "lan_room_joined", room_id = joined.Id, profile_id = Player.Id });
+                }
+                else log(new { @event = "lan_room_join_rejected", room_id = targetRoom, status, profile_id = Player.Id });
+            }
+            else
+            {
+                Send("packet_res_join_room", Bytes(6, 0));
+                log(new { @event = "join_room_offline_rejected", room_id = targetRoom });
+            }
         }
         else if (Is("packet_req_connect_server"))
         {
             LobbyWire.Size(p, 4, 8); uint selected = BitConverter.ToUInt32(p, 0);
             if (!LobbyWire.Groups.Any(g => g.Id == selected)) throw new InvalidDataException("unknown local server ID");
+            hub?.SetChannel(Player.Id, selected);
             handoffs[Player.Id] = (Platform.TickCount64 + 30000, selected); Send("packet_res_connect_server", U32(0));
         }
         else if (Is("packet_req_switch_to_lobby"))
         {
             _ = Player; LobbyWire.Size(p, 0, 4); StopPlaytime(); LeaveCards();
             bool fromMatch = active == "game" || roundResult != null;
+            if (hub != null && hub.IsLanHost) pendingBroadcasts.AddRange(hub.LeaveRoom(Player.Id));
             Send("packet_res_switch_to_lobby", Bytes(0)); Enter(1);
             if (fromMatch) PushUpdatedProfile("switch_to_lobby");
-            room = null; roundId = ""; roundResult = null; active = "lobby"; enchantSession.Remaining = 0; ResetBots();
+            room = null; roundId = ""; roundResult = null; ClearRoundFinishAllowance(); active = "lobby"; enchantSession.Remaining = 0; ResetBots();
         }
         else if (Is("packet_req_wait_stage"))
         {
@@ -268,6 +432,14 @@ internal sealed partial class LobbySession
             else
             {
                 bool fromMatch = active == "game" || CurrentRoom.State is "finished" or "finishing" or "starting";
+                if (fromMatch || roundFinishPending)
+                {
+                    // Tank Battle (gpm_ttd, mode 27) emits finish_one_round (0xd0048) twice
+                    // both on manual exit and on round end (~100ms to ~5s apart) after wait_stage.
+                    roundFinishPending = false;
+                    roundFinishLateAcksRemaining = MaxLateRoundFinishAcks;
+                    roundFinishGraceUntilMs = Platform.TickCount64 + LateRoundFinishGraceMs;
+                }
                 CurrentRoom.State = "waiting"; roundResult = null; active = "room"; ResetBots();
                 Send("packet_res_wait_stage", U32(0));
                 if (fromMatch) PushUpdatedProfile("wait_stage");
@@ -357,12 +529,28 @@ internal sealed partial class LobbySession
         }
         else if (Is("packet_req_finish_one_round"))
         {
-            _ = Player; _ = CurrentRoom; LobbyWire.Size(p, 0, 4);
-            if (CurrentRoom.State is not ("starting" or "finishing" or "finished")) throw new InvalidDataException("round finish outside game");
+            _ = Player; LobbyWire.Size(p, 0, 4);
+            bool inActiveRound = room != null && room.State is "starting" or "finishing" or "finished";
+            bool inLateGrace = roundFinishLateAcksRemaining > 0 && Platform.TickCount64 <= roundFinishGraceUntilMs;
+            if (!inActiveRound && !roundFinishPending && !inLateGrace) throw new InvalidDataException("round finish outside game");
             StopPlaytime();
-            Send("packet_res_finish_one_round", []);
-            if (CurrentRoom.State == "starting") CurrentRoom.State = "finishing";
-            log(new { @event = "round_finish_ack_sent" });
+            if (inActiveRound)
+            {
+                roundFinishPending = false;
+                Send("packet_res_finish_one_round", []);
+                if (CurrentRoom.State == "starting") CurrentRoom.State = "finishing";
+                log(new { @event = "round_finish_ack_sent" });
+            }
+            else
+            {
+                if (roundFinishPending) roundFinishPending = false;
+                else if (roundFinishLateAcksRemaining > 0) roundFinishLateAcksRemaining--;
+                Send("packet_res_finish_one_round", []);
+                // Tank Battle (mode 27) can emit duplicate finish_one_round packets after
+                // wait_stage has already returned the room to "waiting". ACK within the
+                // bounded grace window without reverting room.State or dropping TCP.
+                log(new { @event = "round_finish_late_ack_sent", remaining = roundFinishLateAcksRemaining, context = DiagnosticContext() });
+            }
         }
         else if (Is("packet_req_pve_end_of_round"))
         {
@@ -417,21 +605,38 @@ internal sealed partial class LobbySession
             // so record the requested value and the state instead.
             LobbyWire.Size(p, 1, 5);
             byte requested = p[0];
-            bool accepted = CurrentRoom.Owner == Player.Id && requested is 1 or 2 &&
+            bool canChange = hub != null && hub.IsLanHost
+                ? hub.IsMember(CurrentRoom, Player.Id)
+                : CurrentRoom.Owner == Player.Id;
+            bool accepted = canChange && requested is 1 or 2 &&
                 CurrentRoom.State is "waiting" or "starting";
             if (accepted)
             {
-                CurrentRoom.Army = requested;
-                Send("packet_res_set_army", Join(Bytes(0), U32(Player.Id), Bytes(requested, 0)));
+                if (CurrentRoom.Owner == Player.Id) CurrentRoom.Army = requested;
+                hub?.UpdateMemberArmy(CurrentRoom, Player.Id, requested);
+                byte[] armyPayload = Join(Bytes(0), U32(Player.Id), Bytes(requested, 0));
+                Send("packet_res_set_army", armyPayload);
+                if (hub != null && hub.IsLanHost)
+                {
+                    pendingBroadcasts.AddRange(hub.BroadcastToRoom(CurrentRoom, Player.Id, "packet_res_set_army", armyPayload));
+                    pendingBroadcasts.AddRange(hub.BroadcastPeers(CurrentRoom, Player.Id));
+                    Send("packet_gs_peerinfo_list", hub.SnapshotPeers(CurrentRoom, AdvertisedHostIp().ToString()));
+                }
             }
             log(new { @event = "local_army_request", requested, accepted, state = CurrentRoom.State, owner = CurrentRoom.Owner == Player.Id });
         }
         else if (Is("packet_req_first_weaponset"))
         {
             LobbyWire.Size(p, 5, 9);
-            if (CurrentRoom.Owner != Player.Id || BitConverter.ToUInt32(p, 0) != Player.Id || p[4] > 6) throw new InvalidDataException("invalid weaponset");
-            byte requested = p[4], selected = ResolveFirstWeaponClass(Player, inv, requested, CurrentRoom.Army);
-            CurrentRoom.FirstClass = selected; Send("packet_res_first_weaponset", Join(U32(1), U32(Player.Id), Bytes(selected)));
+            uint reqPlayer = BitConverter.ToUInt32(p, 0);
+            bool allowed = hub != null && hub.IsLanHost
+                ? reqPlayer == Player.Id && hub.IsMember(CurrentRoom, Player.Id)
+                : CurrentRoom.Owner == Player.Id && reqPlayer == Player.Id;
+            if (!allowed || p[4] > 6) throw new InvalidDataException("invalid weaponset");
+            byte army = hub != null ? hub.MemberArmy(CurrentRoom, Player.Id, CurrentRoom.Army) : CurrentRoom.Army;
+            byte requested = p[4], selected = ResolveFirstWeaponClass(Player, inv, requested, army);
+            if (CurrentRoom.Owner == Player.Id) CurrentRoom.FirstClass = selected;
+            Send("packet_res_first_weaponset", Join(U32(1), U32(Player.Id), Bytes(selected)));
             var kit = Player.State.kits.SingleOrDefault(k => k.@class == selected);
             var primary = kit == null || kit.slots.Count <= 2 ? null : Player.State.items.SingleOrDefault(i => i.serial == kit.slots[2]);
             string? weaponName = primary != null && inv.Catalogue.TryGetValue(primary.code, out var weapon) ? weapon["name"] : null;
@@ -440,25 +645,61 @@ internal sealed partial class LobbySession
         }
         else if (Is("packet_req_create_room"))
         {
-            var created = LobbyWire.Create(p, Player.Id); StopPlaytime(); LeaveCards(); room = created; active = "room";
+            var created = LobbyWire.Create(p, Player.Id, out string password); StopPlaytime(); LeaveCards(); ClearRoundFinishAllowance(); room = created; active = "room";
+            if (hub != null && hub.IsLanHost)
+                hub.CreateRoom(created, hub.GetChannel(Player.Id), this, Player, password, localIp ?? IPAddress.Loopback);
             Send("packet_res_create_room", Bytes(0)); Send("packet_gs_res_room_info", LobbyWire.RoomInfo(room)); PeersAndStart();
-            log(new { @event = "local_room_created", map_id = room.Settings[0], mode = room.Settings[1], capacity = room.Settings[5] });
+            log(new { @event = "local_room_created", room_id = room.Id, map_id = room.Settings[0], mode = room.Settings[1], capacity = room.Settings[5], has_password = room.HasPassword });
         }
         else if (Is("packet_gs_req_ready_tostart"))
         {
             if (CurrentRoom.State != "waiting") throw new InvalidDataException("ready outside waiting room");
             LobbyWire.Size(p, 5, 9); uint player = BitConverter.ToUInt32(p, 0);
-            if (player != Player.Id || player != CurrentRoom.Owner || p[4] > 1) throw new InvalidDataException("invalid ready");
-            CurrentRoom.Ready = p[4] != 0; Send("packet_gs_res_ready_tostart", Join(U32(player), Bytes(p[4], 0)));
+            bool allowed = hub != null && hub.IsLanHost
+                ? player == Player.Id && hub.IsMember(CurrentRoom, Player.Id)
+                : player == Player.Id && player == CurrentRoom.Owner;
+            if (!allowed || p[4] > 1) throw new InvalidDataException("invalid ready");
+            bool ready = p[4] != 0;
+            if (CurrentRoom.Owner == Player.Id) CurrentRoom.Ready = ready;
+            hub?.UpdateMemberReady(CurrentRoom, Player.Id, ready);
+            byte[] readyPayload = Join(U32(player), Bytes(p[4], 0));
+            Send("packet_gs_res_ready_tostart", readyPayload);
+            if (hub != null && hub.IsLanHost)
+            {
+                pendingBroadcasts.AddRange(hub.BroadcastToRoom(CurrentRoom, Player.Id, "packet_gs_res_ready_tostart", readyPayload));
+                pendingBroadcasts.AddRange(hub.BroadcastPeers(CurrentRoom, Player.Id));
+            }
         }
         else if (Is("packet_gs_req_startgame"))
         {
-            _ = Player; CurrentRoom.State = "countdown"; active = "game"; Send("packet_gs_req_start_countdown", Bytes(1));
+            _ = Player;
+            if (hub != null && hub.IsLanHost && CurrentRoom.Owner != Player.Id)
+            {
+                log(new { @event = "non_owner_start_ignored", profile_id = Player.Id, room_id = CurrentRoom.Id });
+            }
+            else
+            {
+                CurrentRoom.State = "countdown"; active = "game";
+                byte[] cd = Bytes(1);
+                Send("packet_gs_req_start_countdown", cd);
+                if (hub != null && hub.IsLanHost)
+                    pendingBroadcasts.AddRange(hub.BroadcastToRoom(CurrentRoom, Player.Id, "packet_gs_req_start_countdown", cd));
+            }
         }
         else if (Is("packet_gs_req_change_roominfo"))
         {
-            Send("packet_gs_res_change_roominfo", LobbyWire.Change(CurrentRoom, p));
-            if (CurrentRoom.Settings[2] != 0) Send("packet_res_activate_start_button", Bytes(1));
+            if (hub != null && hub.IsLanHost && CurrentRoom.Owner != Player.Id)
+            {
+                log(new { @event = "non_owner_room_change_ignored", profile_id = Player.Id, room_id = CurrentRoom.Id });
+            }
+            else
+            {
+                byte[] changed = LobbyWire.Change(CurrentRoom, p);
+                Send("packet_gs_res_change_roominfo", changed);
+                if (CurrentRoom.Settings[2] != 0) Send("packet_res_activate_start_button", Bytes(1));
+                if (hub != null && hub.IsLanHost)
+                    pendingBroadcasts.AddRange(hub.BroadcastToRoom(CurrentRoom, Player.Id, "packet_gs_res_change_roominfo", changed));
+            }
         }
         else if (Is("packet_gs_req_server_ready"))
         {
@@ -467,22 +708,36 @@ internal sealed partial class LobbySession
         }
         else if (Is("packet_gs_res_start_countdown"))
         {
-            if (CurrentRoom.State != "countdown") throw new InvalidDataException("unexpected countdown acknowledgement");
-            StopPlaytime(); RefreshEconomy();
-            LeaveCards();
-            if (Player.AutoRecover && Player.Condition < 12000)
+            if (hub != null && hub.IsLanHost && CurrentRoom.Owner != Player.Id)
             {
-                var restored = inv.Recover(Player.Id); Inventory.SetEconomy(Player, restored.State); ConditionPacket();
-                log(new { @event = "automatic_condition_recovery", status = restored.Status, condition = Player.Condition });
+                // Owner's countdown completion drives backendId assignment and game start.
+                log(new { @event = "joiner_countdown_ack_ignored", profile_id = Player.Id, room_id = CurrentRoom.Id });
             }
-            CurrentRoom.State = "starting"; botConfig(BotConfiguration(CurrentRoom));
-            roundId = Guid.NewGuid().ToString("N"); roundResult = null;
-            // Native 0x497161..0x497199: u32 superpeer_id (+0), u8 dedicated (+4),
-            // u8 nCurRound (+5 -> [0x83cea0]+0x2C -> Flash RoomInfo.nCurRound), u8 result (+6).
-            // Sending nCurRound=0 caused Flash EOR getters (0x531FDA / 0x52C749) to
-            // underflow index (round - 1) and fault 5 seconds into the result screen.
-            Send("packet_res_backendid", U16(1)); Send("packet_gs_res_startgame", Join(U32(Player.Id), Bytes(0, 1, 0)));
-            log(new { @event = "local_game_start_sent", host = Player.Id, backend_id = 1, round = 1 });
+            else
+            {
+                if (CurrentRoom.State != "countdown") throw new InvalidDataException("unexpected countdown acknowledgement");
+                StopPlaytime(); RefreshEconomy();
+                LeaveCards();
+                if (Player.AutoRecover && Player.Condition < 12000)
+                {
+                    var restored = inv.Recover(Player.Id); Inventory.SetEconomy(Player, restored.State); ConditionPacket();
+                    log(new { @event = "automatic_condition_recovery", status = restored.Status, condition = Player.Condition });
+                }
+                CurrentRoom.State = "starting";
+                if (hub == null || !hub.IsLanHost || IsLocalLoopback) botConfig(BotConfiguration(CurrentRoom));
+                roundId = Guid.NewGuid().ToString("N"); roundResult = null; roundFinishPending = true;
+                if (hub != null && hub.IsLanHost)
+                {
+                    pendingBroadcasts.AddRange(hub.BroadcastStartGame(CurrentRoom, Player.Id, roundId));
+                    Send("packet_gs_peerinfo_list", hub.SnapshotPeers(CurrentRoom, AdvertisedHostIp().ToString()));
+                }
+                // Native 0x497161..0x497199: u32 superpeer_id (+0), u8 dedicated (+4),
+                // u8 nCurRound (+5 -> [0x83cea0]+0x2C -> Flash RoomInfo.nCurRound), u8 result (+6).
+                // Sending nCurRound=0 caused Flash EOR getters (0x531FDA / 0x52C749) to
+                // underflow index (round - 1) and fault 5 seconds into the result screen.
+                Send("packet_res_backendid", U16(1)); Send("packet_gs_res_startgame", Join(U32(Player.Id), Bytes(0, 1, 0)));
+                log(new { @event = "local_game_start_sent", host = Player.Id, backend_id = 1, round = 1, members = CurrentRoom.Members.Count });
+            }
         }
         else if (Is("packet_req_clan_list"))
         {
@@ -496,7 +751,10 @@ internal sealed partial class LobbySession
         {
             // Native 0x4AE368 / 0x4AE3BC: Wide sender, Wide msg, u8 type, u8 subType, u16 extra, u32 gsn.
             var r = new Reader(p); _ = r.Wide(); string msg = r.Wide(); byte chatType = r.Byte(), subType = r.Byte(); ushort extra = r.UShort(); uint gsn = r.UInt(); r.Tail();
-            Send("packet_gs_relay_chatmsg", Join(Wide(Player.Nickname), Wide(msg), Bytes(chatType, subType), U16(extra), U32(gsn)));
+            byte[] chatPayload = Join(Wide(Player.Nickname), Wide(msg), Bytes(chatType, subType), U16(extra), U32(gsn));
+            Send("packet_gs_relay_chatmsg", chatPayload);
+            if (hub != null && hub.IsLanHost && room != null)
+                pendingBroadcasts.AddRange(hub.BroadcastToRoom(room, Player.Id, "packet_gs_relay_chatmsg", chatPayload));
             log(new { @event = "local_chat_relayed", chat_type = chatType, length = msg.Length });
         }
         else if (Is("packet_req_set_game_option")) Send("packet_res_set_game_option", inv.SaveGameOptions(Player.Id, p));
@@ -512,26 +770,44 @@ internal sealed partial class LobbySession
 
 internal sealed class LobbyServer : IAsyncDisposable
 {
-    private readonly TcpListener listener = new(IPAddress.Loopback, 4500);
+    private readonly TcpListener listener;
     private readonly CancellationTokenSource stop = new();
     private readonly Inventory inventory;
     private readonly string evidence;
     private readonly Dictionary<uint, (long, uint)> handoffs = [];
+    private readonly object logLock = new();
+    private readonly bool isLanHost;
+    private readonly int listenPort;
+    private readonly LobbyHub? hub;
+    private readonly ConcurrentDictionary<Guid, Task> clientTasks = new();
     private StreamWriter? log;
     private LobbySession? currentSession;
     private LocalWalletServer? walletServer;
     public Task Completion { get; private set; } = Task.CompletedTask;
-    public LobbyServer(string root) { inventory = new(root); evidence = Path.Combine(root, "evidence"); }
+    public LobbyServer(string root, Features? features = null, int? portOverride = null)
+    {
+        inventory = new(root);
+        evidence = Path.Combine(root, "evidence");
+        isLanHost = features != null && LanNetwork.NormalizeMode(features.NetworkMode) == LanNetwork.ModeHost;
+        listenPort = portOverride ?? (isLanHost ? features!.LanLobbyPort : LanNetwork.DefaultLobbyPort);
+        int gamePort = isLanHost ? features!.LanGamePort : LanNetwork.DefaultGamePort;
+        listener = new(isLanHost ? IPAddress.Any : IPAddress.Loopback, listenPort);
+        hub = isLanHost ? new LobbyHub(inventory, true, listenPort, gamePort, features!.LanHostIp) : null;
+    }
+    internal int BoundPort => ((IPEndPoint)listener.LocalEndpoint).Port;
     private void Record(object value)
     {
-        try { log?.WriteLine(JsonSerializer.Serialize(new { time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0, detail = value })); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException) { }
+        lock (logLock)
+        {
+            try { log?.WriteLine(JsonSerializer.Serialize(new { time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0, detail = value })); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException) { }
+        }
     }
     private void Bots(string value) => BotConfigWriter.Write(Path.Combine(evidence, "local-room-bots.cfg"), value, Record);
     public void Start()
     {
         listener.ExclusiveAddressUse = true;
-        listener.Start(2); // Bind first: never reuse or terminate an unrelated listener.
+        listener.Start(isLanHost ? 16 : 2); // Bind first: never reuse or terminate an unrelated listener.
         try
         {
             Directory.CreateDirectory(evidence);
@@ -539,10 +815,83 @@ internal sealed class LobbyServer : IAsyncDisposable
             walletServer = new LocalWalletServer(() => System.Threading.Volatile.Read(ref currentSession));
             walletServer.Start();
             BotConfigWriter.Write(Path.Combine(evidence, "local-room-bots.cfg"), LobbySession.BotConfiguration(null), Record, required: true);
-            Record(new { @event = "listening", address = "127.0.0.1:4500", implementation = "C#" });
+            if (hub != null) hub.LobbyPort = BoundPort;
+            string bindAddr = (isLanHost ? "0.0.0.0:" : "127.0.0.1:") + BoundPort;
+            Record(new { @event = "listening", address = bindAddr, lan_host = isLanHost, implementation = "C#" });
             Completion = Run();
         }
         catch { listener.Stop(); if (walletServer != null) walletServer.DisposeAsync().AsTask().GetAwaiter().GetResult(); log?.Dispose(); throw; }
+    }
+    private async Task HandleClientAsync(TcpClient client)
+    {
+        using var owned = client;
+        owned.NoDelay = true;
+        using var closeOnStop = stop.Token.Register(owned.Close);
+        IPAddress? localIp = (owned.Client.LocalEndPoint as IPEndPoint)?.Address;
+        IPAddress? remoteIp = (owned.Client.RemoteEndPoint as IPEndPoint)?.Address;
+        bool isLoopback = remoteIp == null || IPAddress.IsLoopback(remoteIp);
+        using var stream = owned.GetStream();
+        using var sendLock = new SemaphoreSlim(1, 1);
+        async Task WriteFrameAsync(byte[] data, CancellationToken ct)
+        {
+            if (data.Length == 0) return;
+            await sendLock.WaitAsync(ct);
+            try { await stream.WriteAsync(data, 0, data.Length, ct); }
+            finally { sendLock.Release(); }
+        }
+        var session = new LobbySession(inventory, handoffs, Bots, Record, hub: hub, push: WriteFrameAsync, localIp: localIp, remoteIp: remoteIp);
+        if (isLoopback) System.Threading.Volatile.Write(ref currentSession, session);
+        Record(new { @event = "connected", remote = remoteIp?.ToString(), lan_host = isLanHost });
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                var prefix = new byte[4]; var readTask = stream.ReadAsync(prefix, 0, 1, stop.Token);
+                // Keep exactly one pending socket read. Checkpoint on
+                // this same session loop, never from a racing timer.
+                while (!readTask.IsCompleted)
+                {
+                    await Task.WhenAny(readTask, Task.Delay(1000, stop.Token));
+                    stop.Token.ThrowIfCancellationRequested();
+                    if (!readTask.IsCompleted)
+                    {
+                        byte[] timed = session.Pulse();
+                        if (timed.Length != 0) await WriteFrameAsync(timed, stop.Token);
+                    }
+                }
+                int read = await readTask;
+                if (read == 0) break;
+                await Platform.ReadExactly(stream, prefix, 1, prefix.Length - 1, stop.Token);
+                uint length = BitConverter.ToUInt32(prefix, 0);
+                if (length > MaxPayload || length % 8 != 0) throw new InvalidDataException("invalid frame prefix");
+                var frame = new byte[length + 20]; prefix.CopyTo(frame, 0);
+                await Platform.ReadExactly(stream, frame, 4, frame.Length - 4, stop.Token);
+                byte[] response = session.Handle(Decode(frame));
+                var broadcasts = session.DrainBroadcasts();
+                if (response.Length != 0) await WriteFrameAsync(response, stop.Token);
+                if (broadcasts.Count != 0) await LobbyHub.FlushAsync(broadcasts, stop.Token);
+            }
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or SocketException or OperationCanceledException or ObjectDisposedException)
+        {
+            if (!stop.IsCancellationRequested)
+                Record(new { @event = "connection_error", error = e.Message, remote = remoteIp?.ToString(), context = session.DiagnosticContext() });
+        }
+        finally
+        {
+            if (isLoopback && ReferenceEquals(System.Threading.Volatile.Read(ref currentSession), session))
+                System.Threading.Volatile.Write(ref currentSession, null);
+            try
+            {
+                session.Close();
+                var leaveFrames = session.DrainBroadcasts();
+                if (leaveFrames.Count != 0 && !stop.IsCancellationRequested)
+                    await LobbyHub.FlushAsync(leaveFrames, stop.Token);
+            }
+            catch (Exception e) { Record(new { @event = "attendance_flush_error", error = e.Message }); }
+            if (!isLanHost || isLoopback) Bots(LobbySession.BotConfiguration(null));
+            Record(new { @event = "disconnected", remote = remoteIp?.ToString() });
+        }
     }
     private async Task Run()
     {
@@ -550,50 +899,20 @@ internal sealed class LobbyServer : IAsyncDisposable
         {
             while (!stop.IsCancellationRequested)
             {
-                using var client = await Platform.Accept(listener, stop.Token); client.NoDelay = true;
-                // Framework NetworkStream cancellation does not abort a pending
-                // socket read. Close only this accepted client during shutdown.
-                using var closeOnStop = stop.Token.Register(client.Close);
-                var session = new LobbySession(inventory, handoffs, Bots, Record);
-                System.Threading.Volatile.Write(ref currentSession, session);
-                Record(new { @event = "connected" });
-                try
+                var client = await Platform.Accept(listener, stop.Token);
+                if (!isLanHost)
                 {
-                    using var stream = client.GetStream();
-                    while (!stop.IsCancellationRequested)
-                    {
-                        var prefix = new byte[4]; var readTask = stream.ReadAsync(prefix, 0, 1, stop.Token);
-                        // Keep exactly one pending socket read. Checkpoint on
-                        // this same session loop, never from a racing timer.
-                        while (!readTask.IsCompleted)
-                        {
-                            await Task.WhenAny(readTask, Task.Delay(1000, stop.Token));
-                            stop.Token.ThrowIfCancellationRequested();
-                            if (!readTask.IsCompleted)
-                            {
-                                byte[] timed = session.Pulse();
-                                if (timed.Length != 0) await stream.WriteAsync(timed, 0, timed.Length, stop.Token);
-                            }
-                        }
-                        int read = await readTask;
-                        if (read == 0) break;
-                        await Platform.ReadExactly(stream, prefix, 1, prefix.Length - 1, stop.Token);
-                        uint length = BitConverter.ToUInt32(prefix, 0);
-                        if (length > MaxPayload || length % 8 != 0) throw new InvalidDataException("invalid frame prefix");
-                        var frame = new byte[length + 20]; prefix.CopyTo(frame, 0);
-                        await Platform.ReadExactly(stream, frame, 4, frame.Length - 4, stop.Token);
-                        byte[] response = session.Handle(Decode(frame));
-                        if (response.Length != 0) await stream.WriteAsync(response, 0, response.Length, stop.Token);
-                    }
+                    await HandleClientAsync(client);
                 }
-                catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or SocketException)
-                { Record(new { @event = "connection_error", error = e.Message }); }
-                finally
+                else
                 {
-                    System.Threading.Volatile.Write(ref currentSession, null);
-                    try { session.Close(); }
-                    catch (Exception e) { Record(new { @event = "attendance_flush_error", error = e.Message }); }
-                    Bots(LobbySession.BotConfiguration(null)); Record(new { @event = "disconnected" });
+                    Guid connId = Guid.NewGuid();
+                    Task task = Task.Run(async () =>
+                    {
+                        try { await HandleClientAsync(client); }
+                        finally { clientTasks.TryRemove(connId, out _); }
+                    });
+                    clientTasks[connId] = task;
                 }
             }
         }
@@ -604,7 +923,12 @@ internal sealed class LobbyServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         stop.Cancel(); listener.Stop();
-        try { await Completion; }
+        try
+        {
+            await Completion;
+            var pending = clientTasks.Values.ToArray();
+            if (pending.Length > 0) await Task.WhenAll(pending);
+        }
         finally { if (walletServer != null) await walletServer.DisposeAsync(); log?.Dispose(); stop.Dispose(); }
     }
 }

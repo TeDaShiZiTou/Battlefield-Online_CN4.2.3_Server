@@ -108,6 +108,141 @@ internal sealed class CoverPictureBox : PictureBox
     }
 }
 
+// Clickable left-side mode selector built on the original 131x77 brushed-steel plate.
+// Offline mode keeps the original OfflineModeButton artwork; Host/Join modes re-letter
+// the blanked steel interior with subtle green/blue tinting matching the skin.
+internal sealed class ModePlateButton : Button
+{
+    private bool over, down;
+    private static readonly Dictionary<string, Bitmap> plateCache = [];
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string ModeKey { get; set; } = LanNetwork.ModeOffline;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string Subtitle { get; set; } = "点击切换联机";
+    public ModePlateButton()
+    {
+        Name = "OfflineModeButton";
+        Text = "单机版";
+        AccessibleName = "单机版 / 联机设置";
+        FlatStyle = FlatStyle.Flat;
+        FlatAppearance.BorderSize = 0;
+        BackColor = Color.Transparent;
+        Cursor = Cursors.Hand;
+        UseVisualStyleBackColor = false;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
+            | ControlStyles.SupportsTransparentBackColor, true);
+    }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = down = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) down = true; Invalidate(); base.OnMouseDown(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    private static Bitmap PlateFor(string mode)
+    {
+        if (plateCache.TryGetValue(mode, out var cached)) return cached;
+        var baseArt = PatcherArt.Named("OfflineModeButton");
+        var plate = new Bitmap(baseArt);
+        if (mode != LanNetwork.ModeOffline)
+        {
+            // Clear baked "单机版" glyphs (x=25..107, y=14..60) by smoothly blending clean interior steel
+            // columns (x=21..24 and x=108..111), preserving the riveted side bars and top/bottom bevels.
+            for (int y = 14; y <= 60; y++)
+            {
+                Color leftC = baseArt.GetPixel(22, y);
+                Color rightC = baseArt.GetPixel(109, y);
+                for (int x = 25; x <= 107; x++)
+                {
+                    float t = (x - 25f) / 82f;
+                    int r = (int)Math.Round(leftC.R + (rightC.R - leftC.R) * t);
+                    int gr = (int)Math.Round(leftC.G + (rightC.G - leftC.G) * t);
+                    int bl = (int)Math.Round(leftC.B + (rightC.B - leftC.B) * t);
+                    int noise = (((x * 37 + y * 17) & 7) - 3);
+                    plate.SetPixel(x, y, Color.FromArgb(255,
+                        Math.Max(0, Math.Min(255, r + noise)),
+                        Math.Max(0, Math.Min(255, gr + noise)),
+                        Math.Max(0, Math.Min(255, bl + noise))));
+                }
+            }
+            for (int y = 14; y <= 63; y++)
+                for (int x = 10; x <= 120; x++)
+                {
+                    var c = plate.GetPixel(x, y);
+                    Color tinted = mode == LanNetwork.ModeHost
+                        ? Color.FromArgb(c.A, Math.Max(0, c.R - 14), Math.Min(255, (int)(c.G * 1.28) + 8), Math.Max(0, c.B - 12))
+                        : Color.FromArgb(c.A, Math.Max(0, c.R - 14), Math.Min(255, (int)(c.G * 1.08) + 4), Math.Min(255, (int)(c.B * 1.38) + 18));
+                    plate.SetPixel(x, y, tinted);
+                }
+        }
+        plateCache[mode] = plate;
+        return plate;
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        int w = ClientSize.Width, h = ClientSize.Height;
+        if (w <= 0 || h <= 0) return;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        var plate = PlateFor(ModeKey);
+        g.DrawImage(plate, ClientRectangle);
+        if (ModeKey != LanNetwork.ModeOffline)
+        {
+            int shift = down ? 1 : 0;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            string title = ModeKey == LanNetwork.ModeHost ? "房主联机" : "加入联机";
+            using var path = new GraphicsPath();
+            using var fontFamily = new FontFamily("Microsoft YaHei UI");
+            using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            float emSize = Math.Max(14f, h * 0.28f);
+            path.AddString(title, fontFamily, (int)FontStyle.Bold, emSize, new RectangleF(shift, shift - 3, w, h - 10), sf);
+            using (var shadow = new Matrix())
+            {
+                shadow.Translate(2f, 2f);
+                using var shadowPath = (GraphicsPath)path.Clone();
+                shadowPath.Transform(shadow);
+                using var sb = new SolidBrush(Color.FromArgb(200, 0, 0, 0));
+                g.FillPath(sb, shadowPath);
+            }
+            using (var outline = new Pen(Color.FromArgb(220, 12, 14, 12), 2.5f) { LineJoin = LineJoin.Round })
+                g.DrawPath(outline, path);
+            using (var fill = new SolidBrush(ModeKey == LanNetwork.ModeHost ? Color.FromArgb(242, 238, 206) : Color.FromArgb(228, 240, 255)))
+                g.FillPath(fill, path);
+        }
+        // Subtle interactive hover/press feedback & tiny mode hint along the bottom inner lip.
+        if (over && Enabled && !down)
+        {
+            using var hoverWash = new SolidBrush(Color.FromArgb(22, 255, 248, 220));
+            g.FillRectangle(hoverWash, 6, 6, w - 12, h - 12);
+            using var rim = new Pen(Color.FromArgb(145, 210, 196, 142));
+            g.DrawRectangle(rim, 4, 4, w - 9, h - 9);
+        }
+        else if (down && Enabled)
+        {
+            using var pressWash = new SolidBrush(Color.FromArgb(46, 0, 0, 0));
+            g.FillRectangle(pressWash, 6, 6, w - 12, h - 12);
+        }
+        else if (!Enabled)
+        {
+            using var dimWash = new SolidBrush(Color.FromArgb(60, 0, 0, 0));
+            g.FillRectangle(dimWash, 6, 6, w - 12, h - 12);
+        }
+        if (ModeKey != LanNetwork.ModeOffline || (over && Enabled))
+        {
+            using var subFont = new Font("Microsoft YaHei UI", Math.Max(7.5f, h * 0.105f));
+            var subRect = new Rectangle(8, h - 22, w - 16, 14);
+            using var subBg = new SolidBrush(Color.FromArgb(175, 14, 16, 14));
+            g.FillRectangle(subBg, subRect);
+            TextRenderer.DrawText(g, Subtitle, subFont, subRect,
+                ModeKey == LanNetwork.ModeHost ? Color.FromArgb(165, 235, 178)
+                : ModeKey == LanNetwork.ModeJoin ? Color.FromArgb(162, 208, 252)
+                : Color.FromArgb(226, 222, 198),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -6, -6));
+    }
+}
+
 internal sealed class PatcherWindow : Form
 {
     public const string Credit = "特大狮子头制作 免费使用 禁止倒卖";
@@ -117,6 +252,10 @@ internal sealed class PatcherWindow : Form
     private readonly Func<string, CancellationToken, Task<int>> videoRunner;
     private readonly CheckBox vsync = new() { Name = "DisableVsync", Text = "禁用垂直同步", AutoSize = false };
     private readonly CheckBox mouse = new() { Name = "DisableMouseSmoothing", Text = "禁用鼠标平滑", AutoSize = false };
+    private readonly CheckBox vulkan = new() { Name = "EnableVulkan", Text = "启用 Vulkan (DXVK)", AutoSize = false };
+    private readonly CheckBox performance = new() { Name = "EnablePerformanceMode", Text = "性能与高DPI优化", AutoSize = false };
+    private readonly ModePlateButton modeButton = new();
+    private Features lanOptions = new();
     private string statusText = "准备就绪";
     private readonly PatcherButton start, check, settings;
     private readonly ToolTip tips = new();
@@ -129,6 +268,9 @@ internal sealed class PatcherWindow : Form
     internal bool VideoActive => videoSession != null;
     internal CheckBox Vsync => vsync;
     internal CheckBox MouseSmoothing => mouse;
+    internal CheckBox Vulkan => vulkan;
+    internal CheckBox Performance => performance;
+    internal ModePlateButton ModeButton => modeButton;
     internal PatcherButton StartButton => start;
     internal string StatusText => statusText;
 
@@ -160,7 +302,9 @@ internal sealed class PatcherWindow : Form
         Controls.Add(panel);
         vsync.Bounds = new Rectangle(198, 493, 174, 32);
         mouse.Bounds = new Rectangle(386, 493, 174, 32);
-        foreach (var box in new[] { vsync, mouse })
+        vulkan.Bounds = new Rectangle(198, 533, 178, 32);
+        performance.Bounds = new Rectangle(386, 533, 174, 32);
+        foreach (var box in new[] { vsync, mouse, vulkan, performance })
         {
             box.ForeColor = Color.FromArgb(230, 230, 217); box.BackColor = Color.Transparent;
             box.Font = new Font(Font.FontFamily, 10f); box.Cursor = Cursors.Hand;
@@ -172,9 +316,9 @@ internal sealed class PatcherWindow : Form
         close.Click += (_, _) => Close();
         var minimize = AddButton("MinimizeButton", "最小化", new(738, 162, 22, 21), 187, 188, 189, 187);
         minimize.Click += (_, _) => WindowState = FormWindowState.Minimized;
-        var region = AddButton("OfflineModeButton", "单机版", new(48, 480, 131, 77), 267, 267, 267, 267);
-        region.Artwork = PatcherArt.Named("OfflineModeButton");
-        region.Enabled = false;
+        modeButton.Bounds = new Rectangle(48, 480, 131, 77);
+        modeButton.Click += (_, _) => OpenLanSettings();
+        Controls.Add(modeButton);
         start = AddButton("StartGameButton", "启动游戏", new(572, 480, 163, 77), 193, 194, 195, 260, true);
         start.BackColor = Color.Transparent;
         start.Click += async (_, _) => await StartGame();
@@ -195,9 +339,15 @@ internal sealed class PatcherWindow : Form
         tips.SetToolTip(check, "只读检查单机运行文件和两个开关补丁，不下载、不覆盖文件。");
         tips.SetToolTip(vsync, "禁用实际 D3D9 垂直同步，下次启动生效。");
         tips.SetToolTip(mouse, "禁用实际鼠标平滑，下次启动生效。");
-        var options = Features.Load(root); vsync.Checked = options.DisableVsync; mouse.Checked = options.DisableMouseSmoothing;
+        tips.SetToolTip(vulkan, "启用 DXVK 3.2.1 将 D3D9 转译为 Vulkan，日志输出至 offline\\evidence\\dxvk\\BFOClient_d3d9.log，下次启动生效。");
+        tips.SetToolTip(performance, "启用高 DPI 防模糊（HIGHDPIAWARE）、禁用 DX9 全屏优化、高于正常进程优先级，并关闭 Win11 电源节流与计时器精度限制（保护游戏原生 timeBeginPeriod(1)），下次启动生效。");
+        tips.SetToolTip(modeButton, "点击切换单机模式、房主建房或加入好友 Radmin VPN / 局域网房间。");
+        var options = Features.Load(root);
+        lanOptions = options;
+        vsync.Checked = options.DisableVsync; mouse.Checked = options.DisableMouseSmoothing; vulkan.Checked = options.EnableVulkan; performance.Checked = options.EnablePerformanceMode;
+        RefreshModeButton();
         loading = false;
-        vsync.CheckedChanged += (_, _) => Save(); mouse.CheckedChanged += (_, _) => Save();
+        vsync.CheckedChanged += (_, _) => Save(); mouse.CheckedChanged += (_, _) => Save(); vulkan.CheckedChanged += (_, _) => Save(); performance.CheckedChanged += (_, _) => Save();
         FormClosing += OnClosing;
         close.BringToFront(); minimize.BringToFront();
         ResumeLayout(false);
@@ -220,7 +370,35 @@ internal sealed class PatcherWindow : Form
             TextAlign = ContentAlignment.MiddleLeft };
         Controls.Add(label); return label;
     }
-    private Features Selected() => new() { DisableVsync = vsync.Checked, DisableMouseSmoothing = mouse.Checked };
+    private void RefreshModeButton()
+    {
+        string mode = LanNetwork.NormalizeMode(lanOptions.NetworkMode);
+        modeButton.ModeKey = mode;
+        (modeButton.Text, modeButton.Subtitle) = mode switch
+        {
+            LanNetwork.ModeHost => ("房主联机", $"TCP {lanOptions.LanLobbyPort} / UDP {lanOptions.LanGamePort}"),
+            LanNetwork.ModeJoin => ("加入联机", string.IsNullOrWhiteSpace(lanOptions.LanHostIp) ? "点击设置房主 IP" : lanOptions.LanHostIp.Trim()),
+            _ => ("单机版", "点击切换联机")
+        };
+        modeButton.AccessibleName = modeButton.Text + "（点击切换联机模式）";
+        modeButton.Invalidate();
+    }
+    private void OpenLanSettings()
+    {
+        if (session != null || videoSession != null || checking) return;
+        using var dialog = new LanSettingsDialog(Selected());
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        lanOptions = lanOptions with
+        {
+            NetworkMode = dialog.SelectedMode,
+            LanHostIp = dialog.SelectedHostIp,
+            LanLobbyPort = dialog.SelectedLobbyPort,
+            LanGamePort = dialog.SelectedGamePort
+        };
+        RefreshModeButton();
+        Save();
+    }
+    private Features Selected() => lanOptions with { DisableVsync = vsync.Checked, DisableMouseSmoothing = mouse.Checked, EnableVulkan = vulkan.Checked, EnablePerformanceMode = performance.Checked };
     private void Save()
     {
         if (loading) return;
@@ -294,16 +472,18 @@ internal sealed class PatcherWindow : Form
             await Task.Run(() => {
                 LaunchPreflight.Validate(root);
                 NativeFeatures.Prepare(root, selected);
+                VulkanMode.Validate(root, selected.EnableVulkan);
                 string clientPath = Path.Combine(root, "runtime", "BFOClient.exe");
                 LargeAddressAwarePatch.Prepare(clientPath);
                 ClientUiCleanupPatch.Prepare(clientPath);
+                EorBoardPatch.Prepare(clientPath);
             });
             statusText = "运行文件和开关补丁检查通过";
         }
         catch (Exception e) { statusText = "检查失败：" + e.Message; MessageBox.Show(this, e.Message, "文件检查失败"); }
         finally { checking = false; UpdateEnabled(); }
     }
-    private void UpdateEnabled() => start.Enabled = check.Enabled = settings.Enabled = vsync.Enabled = mouse.Enabled
+    private void UpdateEnabled() => start.Enabled = check.Enabled = settings.Enabled = vsync.Enabled = mouse.Enabled = vulkan.Enabled = performance.Enabled = modeButton.Enabled
         = session == null && videoSession == null && !checking;
 
     internal async Task OpenVideoOptions()
@@ -383,12 +563,19 @@ internal static class PatcherSkinTests
             }
         Require(changed > 20000 && ReferenceEquals(form.BackgroundImage, clean), "obsolete lower status/region/update artwork removed; all other artwork unchanged");
         Require(!controls.Any(c => c.Name is "LaunchMode" or "RegionName" or "LaunchStatus" or "OriginalArt280" or "RegionButton"), "obsolete lower labels and update-after-start removed");
-        var modeButton = (PatcherButton)controls.Single(c => c.Name == "OfflineModeButton");
-        Require(modeButton.Text == "单机版" && modeButton.Artwork != null && !modeButton.Enabled, "offline-mode badge has real relabelled artwork, not an obsolete region selector");
+        var modeButton = (ModePlateButton)controls.Single(c => c.Name == "OfflineModeButton");
+        Require(modeButton.Text == "单机版" && modeButton.Enabled, "left mode plate is clickable for offline/LAN switching");
+        Require(!controls.Any(c => c.Name == "LanSettingsButton"), "separate bottom LAN button removed after moving to left mode plate");
         Require(controls.Single(c => c.Name == "LocalVersion").Text == "当前版本：4.2.3", "version label contains only the client version; offline-mode badge retained separately");
         var switchesArea = new Rectangle((int)(180 * scale), (int)(480 * scale), (int)(382 * scale), (int)(102 * scale));
-        Require(controls.OfType<CheckBox>().All(c => c.Parent == form && switchesArea.Contains(c.Bounds)), "both real switches moved outside banner into former status area");
-        Require(!form.Vsync.Bounds.IntersectsWith(form.MouseSmoothing.Bounds), "lower switches do not overlap");
+        Require(controls.OfType<CheckBox>().All(c => c.Parent == form && switchesArea.Contains(c.Bounds)), "all real switches moved outside banner into former status area");
+        Require(Math.Abs(form.Performance.Left - form.MouseSmoothing.Left) <= 1 && Math.Abs(form.Performance.Top - form.Vulkan.Top) <= 1, "2x2 checkbox grid aligned cleanly");
+        Require(!form.Vsync.Bounds.IntersectsWith(form.MouseSmoothing.Bounds)
+            && !form.Vsync.Bounds.IntersectsWith(form.Vulkan.Bounds)
+            && !form.Vsync.Bounds.IntersectsWith(form.Performance.Bounds)
+            && !form.MouseSmoothing.Bounds.IntersectsWith(form.Vulkan.Bounds)
+            && !form.MouseSmoothing.Bounds.IntersectsWith(form.Performance.Bounds)
+            && !form.Vulkan.Bounds.IntersectsWith(form.Performance.Bounds), "lower 2x2 switches do not overlap");
         Require(!controls.Any(c => c.Name is "OfflineCredit" or "OfflinePanel"), "old banner placeholder removed");
         var banner = (PictureBox)controls.Single(c => c.Name == "PromoBanner");
         Require(ReferenceEquals(banner.Image, PatcherArt.Named("PromoBanner")) && banner.Image.Width > 900 && banner.Image.Height > 400,
@@ -417,9 +604,9 @@ internal static class PatcherSkinTests
         Require(Math.Abs(banner.Left - 55 * scale) < 2 && Math.Abs(banner.Top - 215 * scale) < 2
             && Math.Abs(banner.Width - 672 * scale) < 2 && Math.Abs(banner.Height - 253 * scale) < 2,
             "promo artwork confined to original middle area");
-        Require(!banner.Bounds.IntersectsWith(form.Vsync.Bounds) && !banner.Bounds.IntersectsWith(form.MouseSmoothing.Bounds),
+        Require(!banner.Bounds.IntersectsWith(form.Vsync.Bounds) && !banner.Bounds.IntersectsWith(form.MouseSmoothing.Bounds) && !banner.Bounds.IntersectsWith(form.Vulkan.Bounds) && !banner.Bounds.IntersectsWith(form.Performance.Bounds),
             "lower launch options never cover promo artwork");
-        Require(controls.OfType<CheckBox>().Select(c => c.Text).Order().SequenceEqual(new[] { "禁用垂直同步", "禁用鼠标平滑" }.Order()), "two real switches");
+        Require(controls.OfType<CheckBox>().Select(c => c.Text).Order().SequenceEqual(new[] { "禁用垂直同步", "禁用鼠标平滑", "启用 Vulkan (DXVK)", "性能与高DPI优化" }.Order()), "four real switches");
         Require(form.StartButton.Text == "启动游戏" && form.StartButton.Green, "green offline start button");
         Require(!form.SessionActive && !form.Visible, "constructing window never starts game or listener");
         foreach (var c in controls.Where(c => c is Button or CheckBox))
@@ -472,6 +659,13 @@ internal static class PatcherSkinTests
             var psi = PatcherVideoOptions.StartInfo(helper);
             Require(psi.WorkingDirectory == Path.Combine(temp, "runtime") && !psi.UseShellExecute && psi.EnvironmentVariables["__COMPAT_LAYER"] == "RunAsInvoker", "native settings runtime directory and no elevation");
             string video = Path.Combine(temp, "video.con"); File.WriteAllText(video, "keep-2560x1440-ultra");
+            new Features { NetworkMode = LanNetwork.ModeHost, LanHostIp = "26.1.2.3", LanLobbyPort = 4501, LanGamePort = 16568 }.Save(temp);
+            using (var lanDialog = new LanSettingsDialog(Features.Load(temp)))
+            {
+                _ = lanDialog.Handle;
+                Require(lanDialog.SelectedMode == LanNetwork.ModeHost && lanDialog.SelectedHostIp == "26.1.2.3"
+                    && lanDialog.SelectedLobbyPort == 4501 && lanDialog.SelectedGamePort == 16568, "LAN settings dialog loads persisted values");
+            }
             int calls = 0; Features? received = null;
             using var harness = new PatcherWindow(temp, async (r, options, state, stop) => {
                 Interlocked.Increment(ref calls); received = options;
@@ -479,13 +673,17 @@ internal static class PatcherSkinTests
             });
             _ = harness.Handle;
             foreach (var c in All(harness)) _ = c.Handle;
+            Require(harness.ModeButton.Text == "房主联机" && harness.ModeButton.ModeKey == LanNetwork.ModeHost, "left mode plate reflects host mode");
             foreach (bool v in new[] { true, false })
                 foreach (bool m in new[] { true, false })
-                {
-                    harness.Vsync.Checked = v; harness.MouseSmoothing.Checked = m;
-                    Require(Features.Load(temp) is var f && f.DisableVsync == v && f.DisableMouseSmoothing == m, $"persist options {v}/{m}");
-                }
-            harness.Vsync.Checked = true; harness.MouseSmoothing.Checked = true;
+                    foreach (bool vk in new[] { true, false })
+                        foreach (bool pf in new[] { true, false })
+                        {
+                            harness.Vsync.Checked = v; harness.MouseSmoothing.Checked = m; harness.Vulkan.Checked = vk; harness.Performance.Checked = pf;
+                            Require(Features.Load(temp) is var f && f.DisableVsync == v && f.DisableMouseSmoothing == m && f.EnableVulkan == vk && f.EnablePerformanceMode == pf
+                                && f.NetworkMode == LanNetwork.ModeHost && f.LanHostIp == "26.1.2.3" && f.LanLobbyPort == 4501 && f.LanGamePort == 16568, $"persist options {v}/{m}/{vk}/{pf} while preserving LAN config");
+                        }
+            harness.Vsync.Checked = true; harness.MouseSmoothing.Checked = true; harness.Vulkan.Checked = true; harness.Performance.Checked = true;
             Task launch = harness.StartGame();
             void Pump(Func<bool> ready)
             {
@@ -494,14 +692,14 @@ internal static class PatcherSkinTests
                 if (!ready()) throw new TimeoutException("UI mock-session test timed out");
             }
             Pump(() => Volatile.Read(ref calls) == 1 && harness.StatusText == "mock-session-ready");
-            Require(received is { DisableVsync: true, DisableMouseSmoothing: true }, "switches passed to shared launch runner");
-            Require(harness.SessionActive && !harness.StartButton.Enabled && !harness.Vsync.Enabled, "one active session and disabled options");
+            Require(received is { DisableVsync: true, DisableMouseSmoothing: true, EnableVulkan: true, EnablePerformanceMode: true }, "switches passed to shared launch runner");
+            Require(harness.SessionActive && !harness.StartButton.Enabled && !harness.Vsync.Enabled && !harness.Vulkan.Enabled && !harness.Performance.Enabled && !harness.ModeButton.Enabled, "one active session and disabled options");
             Require(!All(harness).Single(c => c.Name == "VideoOptionsButton").Enabled, "video settings disabled while game is active");
             harness.OpenVideoOptions().GetAwaiter().GetResult();
             Require(!harness.VideoActive, "video settings cannot open during game");
             harness.StartGame().GetAwaiter().GetResult(); Require(calls == 1, "duplicate launch ignored");
             harness.StopSession(); Pump(() => launch.IsCompleted); launch.GetAwaiter().GetResult();
-            Require(!harness.SessionActive && harness.StartButton.Enabled && harness.Vsync.Enabled, "cancel cleanup and UI re-enabled");
+            Require(!harness.SessionActive && harness.StartButton.Enabled && harness.Vsync.Enabled && harness.Vulkan.Enabled && harness.Performance.Enabled && harness.ModeButton.Enabled, "cancel cleanup and UI re-enabled");
             using var normalExit = new PatcherWindow(temp, (_, _, state, _) => { state("mock-exit-0"); return Task.FromResult(0); });
             _ = normalExit.Handle;
             Task finished = normalExit.StartGame(); Pump(() => finished.IsCompleted); finished.GetAwaiter().GetResult();

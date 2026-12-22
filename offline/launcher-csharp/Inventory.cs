@@ -203,9 +203,19 @@ internal sealed partial class Inventory
     {
         // _arrMyEquippedDressItem is indexed by class at 0x42B24A. Old
         // rename-based replacements could append duplicate classes/out-of-order
-        // rows. Select the last saved row without rewriting the player's save.
-        return Enumerable.Range(0, 7).Select(c => dresses.LastOrDefault(d => d.@class == c)
-            ?? new Equipment { id = (uint)c + 1, @class = (uint)c, slots = [0, 0, 0, 0, 0, 0, 0] });
+        // rows. Select the last saved row without rewriting the player's save,
+        // and pad to 8 slots on the wire so slot 7 (DFS full-set) is addressable.
+        return Enumerable.Range(0, 7).Select(c =>
+        {
+            var row = dresses.LastOrDefault(d => d.@class == c);
+            if (row == null) return new Equipment { id = (uint)c + 1, @class = (uint)c, slots = [0, 0, 0, 0, 0, 0, 0, 0] };
+            if (row.slots.Count >= 8) return row;
+            return new Equipment
+            {
+                id = row.id, name = row.name, army = row.army, @class = row.@class, flag = row.flag,
+                slots = row.slots.Concat(Enumerable.Repeat(0u, 8 - row.slots.Count)).ToList()
+            };
+        });
     }
     // Native 0x510EBD needs preallocated slots: Alt1..5 plus separate PV6 boost.
     public static byte[] BlankPassive() => Join(U32(0), Bytes(0), U32(6), Zero(24), Wide(""), U32(0), Bytes(0));
@@ -288,7 +298,7 @@ internal sealed partial class Inventory
             state = new Loadout();
             foreach (var r in defaults) state.kits.Add(new Equipment { id = uint.Parse(r["idx"]), name = r["name"], @class = uint.Parse(r["idx"]), slots = Slots.Select(s => r.GetValueOrDefault(s, "") == "" ? 0 : owned[uint.Parse(r[s])]).ToList() });
             string[] dressSlots = ["dress_head", "dress_face", "dress_uniform", "dress_torso_front", "dress_torso_back", "dress_waist", "dress_legs"];
-            foreach (var r in TableAt(0x65B95, "default_dressset")) state.dresses.Add(new Equipment { id = uint.Parse(r["idx"]) + 1, @class = uint.Parse(r["idx"]), slots = dressSlots.Select(s => owned[uint.Parse(r[s])]).ToList() });
+            foreach (var r in TableAt(0x65B95, "default_dressset")) state.dresses.Add(new Equipment { id = uint.Parse(r["idx"]) + 1, @class = uint.Parse(r["idx"]), slots = dressSlots.Select(s => owned[uint.Parse(r[s])]).Append(0u).ToList() });
             db.Query("INSERT INTO local_loadouts VALUES(?,?)", profile, StateJson(state));
         }
         else

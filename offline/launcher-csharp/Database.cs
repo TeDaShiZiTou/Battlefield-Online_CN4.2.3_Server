@@ -9,6 +9,7 @@ namespace BfoOffline;
 internal sealed class Database : IDisposable
 {
     private IntPtr handle;
+    private readonly object sync = new();
     private const string SqliteLibrary = "e_sqlite3";
     [DllImport(SqliteLibrary, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr vfs);
     [DllImport(SqliteLibrary, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_close_v2(IntPtr db);
@@ -34,45 +35,51 @@ internal sealed class Database : IDisposable
     private void Check(int result) { if (result != 0) throw new IOException(Error()); }
     public List<string[]> Query(string sql, params object[] parameters)
     {
-        Check(sqlite3_prepare_v2(handle, Encoding.UTF8.GetBytes(sql + "\0"), -1, out var stmt, IntPtr.Zero));
-        try
+        lock (sync)
         {
-            for (int i = 0; i < parameters.Length; i++)
+            Check(sqlite3_prepare_v2(handle, Encoding.UTF8.GetBytes(sql + "\0"), -1, out var stmt, IntPtr.Zero));
+            try
             {
-                if (parameters[i] is string s)
+                for (int i = 0; i < parameters.Length; i++)
                 {
-                    byte[] bytes = Encoding.UTF8.GetBytes(s + "\0");
-                    Check(sqlite3_bind_text(stmt, i + 1, bytes, bytes.Length - 1, new IntPtr(-1)));
+                    if (parameters[i] is string s)
+                    {
+                        byte[] bytes = Encoding.UTF8.GetBytes(s + "\0");
+                        Check(sqlite3_bind_text(stmt, i + 1, bytes, bytes.Length - 1, new IntPtr(-1)));
+                    }
+                    else Check(sqlite3_bind_int64(stmt, i + 1, Convert.ToInt64(parameters[i])));
                 }
-                else Check(sqlite3_bind_int64(stmt, i + 1, Convert.ToInt64(parameters[i])));
-            }
-            var rows = new List<string[]>();
-            int result;
-            while ((result = sqlite3_step(stmt)) == 100)
-            {
-                var values = new string[sqlite3_column_count(stmt)];
-                for (int c = 0; c < values.Length; c++)
+                var rows = new List<string[]>();
+                int result;
+                while ((result = sqlite3_step(stmt)) == 100)
                 {
-                    int length = sqlite3_column_bytes(stmt, c);
-                    values[c] = Platform.Utf8(sqlite3_column_text(stmt, c), length) ?? "";
+                    var values = new string[sqlite3_column_count(stmt)];
+                    for (int c = 0; c < values.Length; c++)
+                    {
+                        int length = sqlite3_column_bytes(stmt, c);
+                        values[c] = Platform.Utf8(sqlite3_column_text(stmt, c), length) ?? "";
+                    }
+                    rows.Add(values);
                 }
-                rows.Add(values);
+                if (result != 101) throw new IOException(Error());
+                return rows;
             }
-            if (result != 101) throw new IOException(Error());
-            return rows;
+            finally { sqlite3_finalize(stmt); }
         }
-        finally { sqlite3_finalize(stmt); }
     }
     public void Transaction(Action action)
     {
-        Query("BEGIN IMMEDIATE");
-        try { action(); Query("COMMIT"); }
-        catch
+        lock (sync)
         {
-            // An SQLite ON CONFLICT ROLLBACK or RAISE(ROLLBACK, ...) already ends
-            // the transaction; swallow a secondary rollback error so the root cause propagates.
-            try { Query("ROLLBACK"); } catch { }
-            throw;
+            Query("BEGIN IMMEDIATE");
+            try { action(); Query("COMMIT"); }
+            catch
+            {
+                // An SQLite ON CONFLICT ROLLBACK or RAISE(ROLLBACK, ...) already ends
+                // the transaction; swallow a secondary rollback error so the root cause propagates.
+                try { Query("ROLLBACK"); } catch { }
+                throw;
+            }
         }
     }
     public void Dispose() { if (handle != IntPtr.Zero) { sqlite3_close_v2(handle); handle = IntPtr.Zero; } }

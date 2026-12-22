@@ -533,5 +533,79 @@ internal static partial class SelfTests
                 Require(rejected, $"unknown bytes at RVA 0x{rva:x} were overwritten");
             }
         });
+        test("Tank Battle exit tolerates late finish_one_round after wait_stage and rejects unsolicited calls", () => {
+            var store = new Inventory(root, Path.Combine(temp, "tank-exit.sqlite3"));
+            var player = store.ProfileFor("tank-exit");
+            var events = new List<string>();
+            var session = new LobbySession(store, [], _ => { }, e => events.Add(System.Text.Json.JsonSerializer.Serialize(e)));
+            uint seq = 1;
+            List<Packet> Send(string name, byte[] body) => Frames(session.Handle(new Packet(Id(name), seq++, body)));
+            Send("packet_login", Wide(player.Account));
+            Send("packet_req_create_room", Join(Wide("坦克退出"), Bytes(1, 36, 27, 0, 0, 16, 0, 0, 0, 1), Wide(""), U16(200), U16(600), Bytes(1, 0)));
+            Send("packet_gs_req_startgame", []);
+            Send("packet_gs_res_start_countdown", []);
+            // Client exits back to waiting room (wait_stage) before emitting duplicate finish_one_round (0xd0048) packets.
+            var returned = Send("packet_req_wait_stage", Zero(9));
+            Require(returned.Any(f => f.Kind == Id("packet_res_wait_stage")), "wait_stage ACK missing");
+            for (int i = 0; i < LobbySession.MaxLateRoundFinishAcks; i++)
+            {
+                var lateAck = Send("packet_req_finish_one_round", []);
+                Require(lateAck.Count == 1 && lateAck[0].Kind == Id("packet_res_finish_one_round") && lateAck[0].Payload.Length == 0,
+                    $"late finish_one_round #{i + 1} after wait_stage did not return clean empty ACK");
+            }
+            Require(events.Count(s => s.Contains("round_finish_late_ack_sent")) == LobbySession.MaxLateRoundFinishAcks,
+                "late finish_one_round diagnostic events count mismatch");
+            // Calls beyond the bounded grace allowance must still fail.
+            bool rejected = false;
+            try { Send("packet_req_finish_one_round", []); } catch (InvalidDataException) { rejected = true; }
+            Require(rejected, "unsolicited finish_one_round past grace allowance was accepted");
+            // Creating a new room clears any remaining grace allowance from an abandoned round.
+            Send("packet_gs_req_startgame", []);
+            Send("packet_gs_res_start_countdown", []);
+            Send("packet_req_wait_stage", Zero(9));
+            Send("packet_req_create_room", Join(Wide("坦克重开"), Bytes(1, 36, 27, 0, 0, 16, 0, 0, 0, 1), Wide(""), U16(200), U16(600), Bytes(1, 0)));
+            bool rejectedNew = false;
+            try { Send("packet_req_finish_one_round", []); } catch (InvalidDataException) { rejectedNew = true; }
+            Require(rejectedNew, "new room inherited stale roundFinishPending/grace allowance");
+        });
+        test("Hidden costumes (female DFS sets), Karkand PvP rows, and DFS shop tab load and equip cleanly", () => {
+            var store = new Inventory(root, Path.Combine(temp, "hidden-content.sqlite3"));
+            foreach (string table in new[] { "available_game", "Newbie_channel", "Expert_channel", "Melee_channel" })
+            {
+                var karkand = store.TableAt(0x46B58, table)
+                    .Where(r => r["map_id"] == "0" && r["be_map_name"] == "Strike_at_Karkand")
+                    .Select(r => r["max_player"]).Order().ToArray();
+                Require(karkand.SequenceEqual(new[] { "100", "16", "32", "64" }), $"Karkand missing in {table}");
+            }
+            var dfsTab = store.TableAt(0x626D0, "shop_category").SingleOrDefault(r => r["id"] == "39");
+            Require(dfsTab != null && dfsTab["parent_id"] == "3" && dfsTab["name"] == "套装" && dfsTab["filter"].Contains("DFS"),
+                "DFS shop category tab missing");
+            uint[] hiddenCodes = [611600, 611610, 611620, 611630, 611640, 611650, 611660, 611670, 611680, 611690, 611700, 611710];
+            var player = store.ProfileFor("hidden-costumes");
+            foreach (uint code in hiddenCodes)
+            {
+                Require(store.Catalogue.TryGetValue(code, out var item) && Inventory.IsShopListed(item), $"hidden costume missing or unlisted: {code}");
+                var offer = store.Offer(item!);
+                Require(offer.SaleType == 1 && offer.Price == 0 && offer.Tokens == 0, $"hidden costume offer unexpected: {code}");
+                var bought = store.Buy(player.Id, Join(U32(1), U32(code)));
+                Require(bought.Status == 0, $"hidden costume purchase failed: {code}");
+                var owned = bought.State.items.Single(i => i.code == code);
+                var row = bought.State.dresses.Single(d => d.@class == 1);
+                while (row.slots.Count < 8) row.slots.Add(0);
+                int slot = item!.Category2 - 100;
+                row.slots[slot] = owned.serial;
+                var saved = store.Update(player.Id, "dressinfo", Vector([Inventory.DressWire(row)]));
+                Require(saved.State.dresses[1].slots.Count == 8 && saved.State.dresses[1].slots[slot] == owned.serial,
+                    $"hidden costume equip failed: {code} slot={slot}");
+            }
+            var reloaded = new Inventory(root, store.DbPath).ProfileFor(player.Account);
+            Require(reloaded.State.dresses[1].slots.Count == 8 && Inventory.ClientDresses(reloaded.State.dresses).All(d => d.slots.Count == 8),
+                "ClientDresses did not preserve 8 slots for DFS");
+            // Legacy 7-slot saved dresses must pad to 8 slots on the wire without mutating input.
+            var legacy = new List<Equipment> { new() { id = 1, @class = 0, slots = [1, 2, 3, 4, 5, 6, 7] } };
+            var padded = Inventory.ClientDresses(legacy).ToList();
+            Require(padded.Count == 7 && padded.All(d => d.slots.Count == 8) && padded[0].slots[7] == 0 && legacy[0].slots.Count == 7,
+                "legacy 7-slot dress wire padding failed");
+        });
     }
 }

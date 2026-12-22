@@ -224,7 +224,7 @@ def onPlayerKilled( victim, attacker, weapon, assists, object, activeItemIndex )
 		####
 		attacker.score.suicides += 1
 		addScoreTNK( attacker, 'TNK_SCORE_SUICIDE' )
-		if g_scoreDebug: print "onPlayerKilled() - addScoreTNK( ", attacker.getName(), ", SCORE_SUICIDE(", g_scoreTable['SCORE_SUICIDE'], ") )"
+		if g_scoreDebug: print "onPlayerKilled() - addScoreTNK( ", attacker.getName(), ", TNK_SCORE_SUICIDE(", g_scoreTable['TNK_SCORE_SUICIDE'], ") )"
 
 	#------------------------------------------------------------------------------
 	#	killed by own team
@@ -499,7 +499,7 @@ def onVehicleDestroyed( vehicle, attacker ):
 			if g_scoreDebug: print "onVehicleDestroyed - addScoreTNK( ", attacker.getName(), ", TNK_SCORE_STRATEGIC(", g_scoreTable['TNK_SCORE_STRATEGIC'], ") )"
 			bf2.gameLogic.sendGameEvent(attacker, 10, 5) #10 = Replenish, 5 = DestroyStrategic
 
-		elif string.lower(vehicle.templateName) != "mec_light_soldier" and string.lower(vehicle.templateName) != "us_light_soldier":
+		elif vehicle.templateName.lower() != "mec_light_soldier" and vehicle.templateName.lower() != "us_light_soldier":
 			#	destroy vehicle
 			attacker.score.repairs += 1
 			addScoreTNK( attacker, 'TNK_SCORE_KILL_VEHICLE', TNK_BONUS )

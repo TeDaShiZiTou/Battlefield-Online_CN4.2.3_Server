@@ -1,5 +1,11 @@
 {
   "version": 1,
   "disable_vsync": true,
-  "disable_mouse_smoothing": true
+  "disable_mouse_smoothing": true,
+  "enable_vulkan": true,
+  "enable_performance_mode": true,
+  "network_mode": "offline",
+  "lan_host_ip": "",
+  "lan_lobby_port": 4500,
+  "lan_game_port": 16567
 }

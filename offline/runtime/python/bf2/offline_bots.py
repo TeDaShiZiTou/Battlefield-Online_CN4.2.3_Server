@@ -11,6 +11,7 @@ import time
 import random
 
 MAX_MAP_PLAYERS = 100
+MAX_SQUAD_MEMBERS = 8
 # This release ships the four original front-line kits. Assault, Specops and
 # Support collapse into Medic inside Kit::setKitType, so assigning them would
 # only ever produce more medics.
@@ -195,6 +196,10 @@ class Controller:
         self.ticket_key = None
         self.faction_probe = None
         self.last_roster_state = None
+        self.cached_spawns_key = None
+        self.cached_spawns = None
+        self.cached_spawns_time = 0.0
+        self.squad_attempts = {}
         # Native registerHandler deduplicates by PyObject pointer identity.
         self.spawn_handler = self.on_spawn
 
@@ -205,6 +210,10 @@ class Controller:
         self.loadouts = {}
         self.equipment_bags = {}
         self.last_roster_state = None
+        self.cached_spawns_key = None
+        self.cached_spawns = None
+        self.cached_spawns_time = 0.0
+        self.squad_attempts = {}
 
     def choose_class(self, team):
         # An independently shuffled bag per side: every supported class is
@@ -230,7 +239,7 @@ class Controller:
         if reserved_equipment is not None:
             self.equipment_bags[reserved_equipment[0]].append(reserved_equipment[1])
 
-    def on_spawn(self, player, vehicle):
+    def on_spawn(self, player, vehicle, config=None):
         # Same engine-thread API as the original tutorials and gpm_sql.
         # Never replace a human's warehouse equipment or spawn extra players.
         reserved_class = None
@@ -243,7 +252,8 @@ class Controller:
                     self.bf2.GameStatus.Playing, self.bf2.GameStatus.PreGame,
                     self.bf2.GameStatus.StartCountDown):
                 return
-            config = self.read_config()
+            if config is None:
+                config = self.read_config()
             if config.get('enabled') != '1' or self.bf2.serverSettings.getGameMode() not in ROOM_MODES:
                 return
             generation = config.get('round', '')
@@ -403,30 +413,44 @@ class Controller:
             self.timer.setRecurring(3)
 
     def tick(self, unused=None):
+        config = None
+        if self.status in (self.bf2.GameStatus.PreGame, self.bf2.GameStatus.Playing,
+                           self.bf2.GameStatus.StartCountDown):
+            try:
+                config = self.read_config()
+            except Exception:
+                import sys
+                self.log('config read failed: ' + str(sys.exc_info()[1]))
         try:
-            self.reconcile_classes()
+            self.reconcile_classes(config)
         except Exception:
             import sys
             self.log('class reconciliation failed: ' + str(sys.exc_info()[1]))
         try:
-            self.fill()
+            self.fill(config)
         except Exception:
             import sys
             self.log('fill failed: ' + str(sys.exc_info()[1]))
+        try:
+            self.reconcile_squad(config)
+        except Exception:
+            import sys
+            self.log('squad reconciliation failed: ' + str(sys.exc_info()[1]))
         try:
             self.ticket_limit()
         except Exception:
             import sys
             self.log('ticket limit failed: ' + str(sys.exc_info()[1]))
 
-    def reconcile_classes(self):
+    def reconcile_classes(self, config=None):
         # Spawn callbacks can precede Playing or a later native loadout update.
         # Verify live kits after the spawn finishes; never repeatedly replace a
         # matching kit, a dead/vehicle-only bot, a human, or a training actor.
         if self.status not in (self.bf2.GameStatus.PreGame, self.bf2.GameStatus.Playing,
                                self.bf2.GameStatus.StartCountDown):
             return
-        config = self.read_config()
+        if config is None:
+            config = self.read_config()
         if config.get('enabled') != '1' or not config.get('round') or self.bf2.serverSettings.getGameMode() not in ROOM_MODES:
             return
         for player in self.bf2.playerManager.getPlayers():
@@ -437,7 +461,7 @@ class Controller:
                 selected = self.classes.get(key)
                 actual = first_int(player.getKitType())
                 if self.round_key != config['round'] or selected is None or actual != KIT_TYPES[selected]:
-                    self.on_spawn(player, None)
+                    self.on_spawn(player, None, config)
                     selected = self.classes.get(key)
                     if selected is not None:
                         self.log('verified bot %s team %s requested=%d actual=%s' % (
@@ -446,11 +470,100 @@ class Controller:
                 import sys
                 self.log('BOT class verification failed: ' + str(sys.exc_info()[1]))
 
-    def fill(self):
+    def reconcile_squad(self, config=None):
+        # Put the sole human into Squad 1 first (promoted to leader by native
+        # SquadAutoLeaderPatch on BFO.MainDLL.dll 0x0EE24C), then join idle
+        # friendly bots up to SquadManager's native 8-member cap (0x100EF355)
+        # so Q-menu tactical orders ("follow me" / AIRMFollowMe) reach them.
+        if self.status != self.bf2.GameStatus.Playing:
+            return
+        if config is None:
+            config = self.read_config()
+        if config.get('enabled') != '1' or not config.get('round') or self.bf2.serverSettings.getGameMode() not in ROOM_MODES:
+            return
+        if self.round_key != config.get('round'):
+            self.pending = []
+            self.reset_classes()
+            self.round_key = config.get('round')
+        pmgr = self.bf2.playerManager
+        if not hasattr(pmgr, 'addToSquad'):
+            return
+        players = pmgr.getPlayers()
+        humans = []
+        for p in players:
+            if not p.isAIPlayer():
+                humans.append(p)
+        if len(humans) != 1:
+            return
+        human = humans[0]
+        if not hasattr(human, 'getSquadId'):
+            return
+        human_team = first_int(human.getTeam())
+        if human_team not in (1, 2):
+            return
+        human_sqid = first_int(human.getSquadId())
+        if human_sqid is None:
+            return
+        if human_sqid == 0:
+            key = (human_team, human.index, 1)
+            attempts = self.squad_attempts.get(key, 0)
+            if attempts >= 3:
+                return
+            self.squad_attempts[key] = attempts + 1
+            res = pmgr.addToSquad(human_team, 1, human.index)
+            if res is None or res:
+                self.squad_attempts[key] = 3
+                self.log('added human %d team %d squad 1' % (human.index, human_team))
+            else:
+                self.log('engine rejected human %d team %d squad 1' % (human.index, human_team))
+            return
+        if human_sqid < 1:
+            return
+        # Never hijack another player's squad; fill Squad 1 or any squad led by the human.
+        leader = None
+        if hasattr(pmgr, 'getSquadLeader'):
+            try:
+                leader = pmgr.getSquadLeader(human_team, human_sqid)
+            except Exception:
+                leader = None
+        if leader is not None and leader.index != human.index:
+            return
+        if human_sqid != 1 and (leader is None or leader.index != human.index):
+            return
+        in_squad = 0
+        idle_bots = []
+        for p in players:
+            if first_int(p.getTeam()) != human_team:
+                continue
+            if not hasattr(p, 'getSquadId'):
+                continue
+            sqid = first_int(p.getSquadId())
+            if sqid == human_sqid:
+                in_squad += 1
+            elif sqid == 0 and p.isAIPlayer():
+                idle_bots.append(p)
+        for bot in idle_bots:
+            if in_squad >= MAX_SQUAD_MEMBERS:
+                break
+            key = (human_team, bot.index, human_sqid)
+            attempts = self.squad_attempts.get(key, 0)
+            if attempts >= 3:
+                continue
+            self.squad_attempts[key] = attempts + 1
+            res = pmgr.addToSquad(human_team, human_sqid, bot.index)
+            if res is None or res:
+                self.squad_attempts[key] = 3
+                in_squad += 1
+                self.log('added bot %d team %d squad %d' % (bot.index, human_team, human_sqid))
+            else:
+                self.log('engine rejected bot %d team %d squad %d' % (bot.index, human_team, human_sqid))
+
+    def fill(self, config=None):
         if self.status not in (self.bf2.GameStatus.PreGame, self.bf2.GameStatus.Playing,
                                self.bf2.GameStatus.StartCountDown):
             return
-        config = self.read_config()
+        if config is None:
+            config = self.read_config()
         mode = self.bf2.serverSettings.getGameMode()
         if config.get('enabled') != '1' or mode not in ROOM_MODES:
             return
@@ -482,10 +595,19 @@ class Controller:
         self.pending = [(team, ident, stamp) for team, ident, stamp in self.pending
                         if ident not in indices]
         map_name = self.bf2.serverSettings.getMapName().lower()
-        links = self.spawn_links.get(map_name, {})
-        points = spawn_points(self.bf2.objectManager.getObjectsOfType(
-            'dice.hfe.world.ObjectTemplate.SpawnPoint'),
-            self.bf2.objectManager.getObjectsOfType('dice.hfe.world.ObjectTemplate.ControlPoint'), links)
+        spawn_key = (self.round_key, map_name)
+        if (self.cached_spawns_key != spawn_key
+                or self.cached_spawns is None
+                or not self.cached_spawns[1]
+                or not self.cached_spawns[2]
+                or (now - self.cached_spawns_time) >= 15.0):
+            links = self.spawn_links.get(map_name, {})
+            self.cached_spawns = spawn_points(self.bf2.objectManager.getObjectsOfType(
+                'dice.hfe.world.ObjectTemplate.SpawnPoint'),
+                self.bf2.objectManager.getObjectsOfType('dice.hfe.world.ObjectTemplate.ControlPoint'), links)
+            self.cached_spawns_key = spawn_key
+            self.cached_spawns_time = now
+        points = self.cached_spawns
         capacity = min(MAX_MAP_PLAYERS, max(1, int(config.get('capacity', '16'))))
         for team in (1, 2):
             outstanding = len([1 for entry in self.pending if entry[1] not in indices])

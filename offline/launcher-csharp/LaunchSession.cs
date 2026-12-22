@@ -14,9 +14,14 @@ internal static class GameLaunch
     public static readonly string[] NormalArguments = ["--bedllname", "BFO.MainDLL.dll", "--countrycode", "cn", "--usepack", "1", "--ip", "127.0.0.1:4500", "--lang", "zh_cn", "--beoption", "+setLanguage Chinese_Simplified"];
     private static readonly int[] SupportedFrameLimits = [60, 100, 120, 144, 165, 240];
 
-    public static string[] Arguments(string root)
+    public static string[] Arguments(string root) => Arguments(root, "127.0.0.1", LanNetwork.DefaultLobbyPort);
+
+    public static string[] Arguments(string root, string serverIp, int serverPort)
     {
         var args = NormalArguments.ToList();
+        int ipFlag = args.IndexOf("--ip");
+        if (ipFlag < 0 || ipFlag + 1 >= args.Count) throw new InvalidDataException("缺少服务器地址参数");
+        args[ipFlag + 1] = $"{serverIp}:{serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
         int beOption = args.IndexOf("--beoption");
         if (beOption < 0 || beOption + 1 >= args.Count) throw new InvalidDataException("缺少游戏引擎启动选项");
         args[beOption + 1] += " +game.lockFps " + ReadFrameLimit(root).ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -47,8 +52,10 @@ internal static class GameLaunch
 
     public static async Task<int> Run(string root, Features features, Action<string> status, CancellationToken stop)
     {
-        using var mutex = new Mutex(false, @"Local\BFOOfflineLauncher4500", out bool created);
-        if (!created) throw new IOException("已有单机启动会话正在运行。");
+        string mode = LanNetwork.ValidateSettings(features);
+        string mutexName = mode == LanNetwork.ModeJoin ? @"Local\BFOOfflineLauncherJoin" : @"Local\BFOOfflineLauncher4500";
+        using var mutex = new Mutex(false, mutexName, out bool created);
+        if (!created) throw new IOException(mode == LanNetwork.ModeJoin ? "已有联机加入会话正在运行。" : "已有单机/建房启动会话正在运行。");
         // Validate OS/runtime/native prerequisites before binding either local
         // service or patching any game file. Missing platform support must not
         // be misreported as a map-load crash.
@@ -58,27 +65,48 @@ internal static class GameLaunch
             if (!File.Exists(file)) throw new FileNotFoundException("缺少单机运行文件，请保留完整游戏目录。", file);
         stop.ThrowIfCancellationRequested();
         status("正在检查运行库与启动选项……");
-        // Bind first so an occupied port does not cause patch/settings changes.
-        await using var service = new LobbyServer(root);
-        service.Start();
+        LobbyServer? service = null;
+        if (mode != LanNetwork.ModeJoin)
+        {
+            // Bind first so an occupied port does not cause patch/settings changes.
+            service = new LobbyServer(root, features);
+            service.Start();
+        }
         Process? process = null;
         try
         {
             NativeFeatures.Apply(root, features); stop.ThrowIfCancellationRequested();
-            stop.ThrowIfCancellationRequested();
+            VulkanMode.Apply(root, features.EnableVulkan); stop.ThrowIfCancellationRequested();
+            string targetIp = mode switch
+            {
+                LanNetwork.ModeJoin => features.LanHostIp.Trim(),
+                _ => "127.0.0.1"
+            };
+            int targetPort = mode == LanNetwork.ModeOffline ? LanNetwork.DefaultLobbyPort : features.LanLobbyPort;
             var start = new ProcessStartInfo(client) { WorkingDirectory = runtime, UseShellExecute = false };
-            Platform.SetArguments(start, Arguments(root));
+            Platform.SetArguments(start, Arguments(root, targetIp, targetPort));
             start.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker";
-            status("本地 C# 服务已就绪，正在启动游戏……");
+            PerformanceMode.ConfigureEnvironment(start, features.EnablePerformanceMode);
+            VulkanMode.ConfigureEnvironment(start, root, features.EnableVulkan);
+            string modeLabel = mode switch
+            {
+                LanNetwork.ModeHost => $"房主联机已监听 0.0.0.0:{targetPort}",
+                LanNetwork.ModeJoin => $"正在连接房主 {targetIp}:{targetPort}",
+                _ => "本地 C# 服务已就绪"
+            };
+            status(features.EnableVulkan ? $"{modeLabel}（Vulkan / DXVK），正在启动游戏……" : $"{modeLabel}，正在启动游戏……");
             process = Process.Start(start) ?? throw new IOException("无法创建游戏进程。");
+            var perfResult = PerformanceMode.ApplyToProcess(process, features.EnablePerformanceMode);
             string log = Path.Combine(root, "evidence", "launcher-client.log");
-            await TryAppendDiagnostic(log, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()} pid={process.Id} started implementation=C#\n");
-            status($"游戏运行中（PID {process.Id}），画面设置保持不变。 ");
+            await TryAppendDiagnostic(log, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()} pid={process.Id} started mode={mode} target={targetIp}:{targetPort} perf={(features.EnablePerformanceMode ? 1 : 0)} prio={(perfResult.PriorityApplied ? 1 : 0)} throttle_mask=0x{perfResult.PowerThrottlingMask:x} implementation=C#\n");
+            status($"游戏运行中（PID {process.Id}），画面设置保持不变。");
             var exit = Platform.WaitForExit(process);
             var cancelled = Task.Delay(Timeout.Infinite, stop);
-            Task first = await Task.WhenAny(exit, cancelled, service.Completion);
+            Task first = service != null
+                ? await Task.WhenAny(exit, cancelled, service.Completion)
+                : await Task.WhenAny(exit, cancelled);
             if (first == cancelled) stop.ThrowIfCancellationRequested();
-            if (first == service.Completion)
+            if (service != null && first == service.Completion)
             {
                 await service.Completion;
                 throw new IOException("本地服务意外停止，请查看日志。");
@@ -96,6 +124,7 @@ internal static class GameLaunch
                 if (!process.HasExited) { Platform.KillOwnedProcess(process); await Platform.WaitForExit(process); }
                 process.Dispose();
             }
+            if (service != null) await service.DisposeAsync();
         }
     }
 }

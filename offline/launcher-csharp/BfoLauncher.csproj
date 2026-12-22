@@ -26,10 +26,12 @@
     <Copyright>特大狮子头开发 免费使用 不得倒卖</Copyright>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="CompactEntry.cs" />
     <Compile Include="../launcher-framework/*.cs" Link="Framework/%(Filename)%(Extension)" />
     <PackageReference Include="SharpZipLib" Version="1.4.2" />
     <PackageReference Include="System.Text.Json" Version="8.0.6" />
     <Reference Include="Microsoft.VisualBasic" />
+    <Reference Include="System.Speech" />
     <EmbeddedResource Include="Assets/Patcher/*.png" LogicalName="Patcher.%(Filename).png" Condition="'$(HasPatcherSkin)' == 'true'" />
     <EmbeddedResource Include="Assets/Patcher/manifest.json" LogicalName="Patcher.manifest.json" Condition="Exists('Assets/Patcher/manifest.json')" />
     <EmbeddedResource Include="../launcher-framework/Assets/VideoOptions.bin.gz" LogicalName="Patcher.VideoOptions.bin.gz" WithCulture="false" Condition="Exists('../launcher-framework/Assets/VideoOptions.bin.gz')" />

@@ -1,47 +1,59 @@
 namespace BfoOffline;
 
-// Second end-of-round crash guard: the result-board row getter.
+internal sealed record EorBoardGuardPlan(
+    string Path,
+    byte[] Before,
+    byte[] After,
+    bool AlreadyInstalled,
+    bool InstalledAfter);
+
+// Second end-of-round crash guard: bounds-only guards for both EOR row getters.
 //
-// After the five common assignments were removed (RoundEndPatch) the client
-// survived long enough to paint the victory board and then died a few seconds
-// later:
+// 1. result_row at RVA 0x12C749 (VA 0x52C749, stub RVA 0x7D0600):
+//    bool __thiscall result_row(container* ecx, u8 index, row* out)
+//    Copies [begin + index * 0x150 - 0xF0] via 0x52BE59 (private block).
 //
-//   0.535A4642  msvcr90 memcpy                EXCEPTION_ACCESS_VIOLATION
-//   0.52BE99    element copy ctor             (wstring/vector fields of a row)
-//   0.52C783    getter: element[index] -> 0x52BE59
-//   0.52D344    result board fill-in          (0x52D2A7)
+// 2. common_row at RVA 0x131FDA (VA 0x531FDA, stub RVA 0x7D0700):
+//    bool __thiscall common_row(container* ecx, u8 index, common* out)
+//    Copies [begin + index * 0x150 - 0x14C] via 0x531A9C (common block).
 //
-// The getter at 0x52C749 walks a container whose layout is
-//
-//     +0x00  u8             "has data"
-//     +0x0C  begin
-//     +0x10  end            entries are 0x150 bytes each
-//
-// and hands begin + index * 0x150 - 0xF0 to the copy constructor without ever
-// checking that begin/end describe real memory. Offline the container reports
-// "has data" while its begin/end are uninitialised, so the copy constructor
-// reads a wild pointer. The same pattern bit the common block: the payload
-// cannot make the source sane, only a check at the reader can.
-//
-// The getter is redirected to a helper that reproduces the shipped logic and
-// adds the guards the original lacks: a null begin, an end at or below begin,
-// fewer than one whole entry, or more than 64 entries all answer "no row".
-// Callers already handle a negative answer - 0x52D346 jumps to the cleanup
-// exit at 0x52E122 - so the board simply skips that row instead of faulting.
+// Neither shipped getter validates index == 0 (heap underflow!), null begin,
+// end <= begin, absurd container span, null out pointer, or non-user row
+// pointer. Unlike RoundEndPatch's 5 NOPs (which wipe game_result_item at
+// 0x131AC4), these guards preserve all valid EOR data populated by
+// RoundEnd.MatchResult.Payload and return false only for invalid lookups.
 internal static class EorBoardPatch
 {
     internal const uint ImageBase = 0x400000;
+    internal const int SiteLength = 6;      // push ebp / mov ebp,esp / cmp byte [ecx],0
+    internal const int StubReserve = 0x100;
+    private const int EntryStride = 0x150;
+    private const int MaxEntries = 100;     // Matches offline_bots.MAX_MAP_PLAYERS
+    private const int MaxSpanBytes = EntryStride * MaxEntries;
 
     // bool __thiscall result_row(container* ecx, u8 index, row* out)
     internal const int Site = 0x12C749;
-    internal const int SiteLength = 6;      // push ebp / mov ebp,esp / cmp byte [ecx],0
-    internal const int StubRva = 0x7D0600;  // free .oflocal window above the costume helper
-    internal const int StubReserve = 0x100;
+    internal const int StubRva = 0x7D0600;
     private const uint CopyCtor = 0x12BE59;
+    private const int ResultBias = -0xF0;
+
+    // bool __thiscall common_row(container* ecx, u8 index, common* out)
+    internal const int CommonSite = 0x131FDA;
+    internal const int CommonStubRva = 0x7D0700;
+    private const uint CommonCopyCtor = 0x131A9C;
+    private const int CommonBias = -0x14C;
 
     private static readonly byte[] Factory = Platform.FromHex("558bec803900");
 
-    private static byte[] BuildStub()
+    private readonly record struct GetterSpec(string Name, int Site, int StubRva, int Bias, uint CopyCtor);
+
+    private static readonly GetterSpec[] Getters =
+    [
+        new("result_row", Site, StubRva, ResultBias, CopyCtor),
+        new("common_row", CommonSite, CommonStubRva, CommonBias, CommonCopyCtor),
+    ];
+
+    internal static byte[] BuildStub(int stubRva, int elementBias, uint copyCtorRva)
     {
         var c = new List<byte>();
         var toFail = new List<int>();
@@ -49,9 +61,7 @@ internal static class EorBoardPatch
         void Fail(byte opcode) { toFail.Add(c.Count); Emit(opcode, 0x00); }
         void Rel32(uint target)
         {
-            // The E8 opcode has already been emitted, so the call starts one
-            // byte back from the current length.
-            uint from = ImageBase + StubRva + (uint)(c.Count - 1);
+            uint from = ImageBase + (uint)stubRva + (uint)(c.Count - 1);
             Emit(BitConverter.GetBytes(unchecked(ImageBase + target - (from + 5))));
         }
 
@@ -69,31 +79,30 @@ internal static class EorBoardPatch
         Fail(0x76);                              // jbe fail
         Emit(0x8B, 0xC2);                        // mov eax,edx
         Emit(0x2B, 0x41, 0x0C);                  // sub eax,[ecx+0xC]   byte count
-        Emit(0x3D, 0x50, 0x01, 0x00, 0x00);      // cmp eax,0x150
+        Emit(0x3D); Emit(BitConverter.GetBytes(EntryStride));  // cmp eax,0x150
         Fail(0x72);                              // jb fail
-        Emit(0x3D, 0x00, 0x60, 0x00, 0x00);      // cmp eax,0x6000      (64 entries max)
+        Emit(0x3D); Emit(BitConverter.GetBytes(MaxSpanBytes)); // cmp eax,0x8340 (100 entries)
         Fail(0x77);                              // ja fail
         Emit(0x99);                              // cdq
-        Emit(0xBF, 0x50, 0x01, 0x00, 0x00);      // mov edi,0x150
+        Emit(0xBF); Emit(BitConverter.GetBytes(EntryStride));  // mov edi,0x150
         Emit(0xF7, 0xFF);                        // idiv edi            -> entry count
         Emit(0x0F, 0xB6, 0x75, 0x08);            // movzx esi,byte [ebp+8]
+        Emit(0x85, 0xF6);                        // test esi,esi        reject index 0 underflow
+        Fail(0x74);                              // je fail
         Emit(0x39, 0xF0);                        // cmp eax,esi
         Fail(0x72);                              // jb fail
         Emit(0x8B, 0x41, 0x0C);                  // mov eax,[ecx+0xC]
-        Emit(0x69, 0xF6, 0x50, 0x01, 0x00, 0x00);// imul esi,esi,0x150
+        Emit(0x69, 0xF6); Emit(BitConverter.GetBytes(EntryStride)); // imul esi,esi,0x150
         Emit(0x8B, 0x4D, 0x0C);                  // mov ecx,[ebp+0xC]   out row
-        Emit(0x8D, 0x84, 0x06, 0x10, 0xFF, 0xFF, 0xFF); // lea eax,[esi+eax-0xF0]
-        // Range check on the row itself. The container can advertise sane
-        // begin/end and still hand out a wild pointer: the win at 14:02 died
-        // inside msvcp90 reading 0x0000003d, i.e. an element pointer of ~0x25.
-        // A real row lives in the module heap, far above the first 64K and
-        // below the shared user/kernel boundary, so anything outside is junk.
+        Emit(0x85, 0xC9);                        // test ecx,ecx
+        Fail(0x74);                              // je fail
+        Emit(0x8D, 0x84, 0x06); Emit(BitConverter.GetBytes(elementBias)); // lea eax,[esi+eax+bias]
         Emit(0x3D, 0x00, 0x00, 0x01, 0x00);      // cmp eax,0x10000
         Fail(0x72);                              // jb fail
         Emit(0x3D, 0x00, 0x00, 0x00, 0x7F);      // cmp eax,0x7F000000
         Fail(0x73);                              // jae fail
         Emit(0x50);                              // push eax
-        Emit(0xE8); Rel32(CopyCtor);             // call 0x52BE59
+        Emit(0xE8); Rel32(copyCtorRva);          // call copy ctor
         Emit(0xB0, 0x01);                        // mov al,1
         Emit(0xEB, 0x02);                        // jmp done
         int fail = c.Count;                      // fail:
@@ -102,14 +111,13 @@ internal static class EorBoardPatch
         Emit(0x5E);                              // pop esi
         Emit(0x5D);                              // pop ebp
         Emit(0xC2, 0x08, 0x00);                  // ret 8
-        // toFail holds the opcode index; the displacement sits right behind it
-        // and is relative to the next instruction, i.e. at + 2.
         foreach (int at in toFail) c[at + 1] = checked((byte)(fail - (at + 2)));
+        if (c.Count > StubReserve) throw new InvalidOperationException("EOR stub exceeds reserved cave");
         return c.ToArray();
     }
 
-    private static byte[] JumpToStub() => Wire.Join(new byte[] { 0xE9 },
-        BitConverter.GetBytes(unchecked(ImageBase + (uint)StubRva - (ImageBase + (uint)Site + 5))),
+    private static byte[] JumpToStub(int site, int stubRva) => Wire.Join(new byte[] { 0xE9 },
+        BitConverter.GetBytes(unchecked(ImageBase + (uint)stubRva - (ImageBase + (uint)site + 5))),
         new byte[] { 0x90 });
 
     internal static byte[] Patch(byte[] before, bool guard)
@@ -117,37 +125,151 @@ internal static class EorBoardPatch
         var pe = new PeImage(before);
         int nt = checked((int)pe.Read32(60)), opt = nt + 24;
         if (pe.Read32(opt + 28) != ImageBase) throw new InvalidDataException("unsupported result board client");
-        int site = pe.Offset(Site, SiteLength), stub = pe.Offset(StubRva, StubReserve);
-        byte[] have = before.AsSpan(site, SiteLength).ToArray();
-        byte[] stubHave = before.AsSpan(stub, StubReserve).ToArray();
-        byte[] jump = JumpToStub();
-        bool redirected = have.SequenceEqual(jump);
-        byte[] stubWant = BuildStub();
-        bool stubPresent = stubHave.AsSpan(0, stubWant.Length).SequenceEqual(stubWant)
-            && stubHave.Skip(stubWant.Length).All(b => b == 0);
 
         var patches = new List<Patch>();
-        if (guard)
+        foreach (var g in Getters)
         {
-            if (redirected && stubPresent) return before;
-            if (!redirected && !have.SequenceEqual(Factory))
-                throw new InvalidDataException("unknown result board getter at 0x" + Site.ToString("x"));
-            if (!redirected) patches.Add(new Patch(Site, have, jump));
-            patches.Add(new Patch(StubRva, stubHave, Wire.Join(stubWant, new byte[StubReserve - stubWant.Length])));
+            int site = pe.Offset(g.Site, SiteLength), stub = pe.Offset(g.StubRva, StubReserve);
+            byte[] have = before.AsSpan(site, SiteLength).ToArray();
+            byte[] stubHave = before.AsSpan(stub, StubReserve).ToArray();
+            byte[] jump = JumpToStub(g.Site, g.StubRva);
+            bool redirected = have.SequenceEqual(jump);
+            byte[] stubWant = BuildStub(g.StubRva, g.Bias, g.CopyCtor);
+            bool stubPresent = stubHave.AsSpan(0, stubWant.Length).SequenceEqual(stubWant)
+                && stubHave.Skip(stubWant.Length).All(b => b == 0);
+
+            if (guard)
+            {
+                if (redirected && stubPresent) continue;
+                if (!redirected && !have.SequenceEqual(Factory))
+                    throw new InvalidDataException("unknown result board getter " + g.Name + " at 0x" + g.Site.ToString("x"));
+                if (!redirected) patches.Add(new Patch(g.Site, have, jump));
+                if (!stubPresent) patches.Add(new Patch(g.StubRva, stubHave, Wire.Join(stubWant, new byte[StubReserve - stubWant.Length])));
+            }
+            else
+            {
+                if (!redirected && stubHave.All(b => b == 0)) continue;
+                if (!redirected && !have.SequenceEqual(Factory))
+                    throw new InvalidDataException("unknown result board getter " + g.Name + " at 0x" + g.Site.ToString("x"));
+                if (redirected) patches.Add(new Patch(g.Site, have, Factory));
+                if (!stubHave.All(b => b == 0)) patches.Add(new Patch(g.StubRva, stubHave, new byte[StubReserve]));
+            }
         }
-        else
-        {
-            if (!redirected && stubHave.All(b => b == 0)) return before;
-            patches.Add(new Patch(Site, have, Factory));
-            patches.Add(new Patch(StubRva, stubHave, new byte[StubReserve]));
-        }
-        return NativeFeatures.PatchImage(before, patches.ToArray(), true);
+        return patches.Count == 0 ? before : NativeFeatures.PatchImage(before, patches.ToArray(), true);
     }
 
-    internal static bool IsGuarded(byte[] image)
+    internal static bool IsInstalled(byte[] image)
     {
         var pe = new PeImage(image);
-        byte[] have = image.AsSpan(pe.Offset(Site, SiteLength), SiteLength).ToArray();
-        return have.SequenceEqual(JumpToStub());
+        foreach (var g in Getters)
+        {
+            byte[] have = image.AsSpan(pe.Offset(g.Site, SiteLength), SiteLength).ToArray();
+            byte[] stubHave = image.AsSpan(pe.Offset(g.StubRva, StubReserve), StubReserve).ToArray();
+            byte[] stubWant = BuildStub(g.StubRva, g.Bias, g.CopyCtor);
+            if (!have.SequenceEqual(JumpToStub(g.Site, g.StubRva))) return false;
+            if (!stubHave.AsSpan(0, stubWant.Length).SequenceEqual(stubWant)) return false;
+            if (!stubHave.Skip(stubWant.Length).All(b => b == 0)) return false;
+        }
+        return true;
+    }
+
+    internal static bool IsGuarded(byte[] image) => IsInstalled(image);
+
+    internal static EorBoardGuardPlan Prepare(string path, bool enabled = true)
+    {
+        string full = Path.GetFullPath(path);
+        for (FileSystemInfo? item = new FileInfo(full); item != null; item = item is FileInfo file ? file.Directory : ((DirectoryInfo)item).Parent)
+            if ((item.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("BFOClient 必须位于单机版私有目录：" + full);
+        byte[] before = File.ReadAllBytes(full);
+        byte[] after = Patch(before, enabled);
+        return new(full, before, after, IsInstalled(before), IsInstalled(after));
+    }
+
+    internal static object Install(string root, bool enabled = true)
+    {
+        foreach (string name in new[] { "BFOClient", "BFOClient_r" })
+            foreach (var p in System.Diagnostics.Process.GetProcessesByName(name)) { using (p) { throw new IOException("请先正常退出游戏，再更新结算界面边界保护。"); } }
+        var plan = Prepare(Path.Combine(root, "runtime", "BFOClient.exe"), enabled);
+        string? backup = null;
+        if (!plan.Before.SequenceEqual(plan.After))
+        {
+            backup = Path.Combine(root, "evidence", "eor-guards423", "before",
+                "BFOClient.exe." + Atomic.Hash(plan.Before) + ".bak");
+            if (!File.Exists(backup)) Atomic.Write(backup, plan.Before);
+            else if (!File.ReadAllBytes(backup).SequenceEqual(plan.Before))
+                throw new IOException("BFOClient 原始备份校验失败。");
+            Atomic.Write(plan.Path, plan.After);
+            if (!File.ReadAllBytes(plan.Path).SequenceEqual(plan.After))
+                throw new IOException("BFOClient 结算边界保护复验失败。");
+        }
+        var applied = Prepare(plan.Path, enabled);
+        var pe = new PeImage(applied.Before);
+        return new
+        {
+            success = true,
+            path = plan.Path,
+            changed = !plan.Before.SequenceEqual(plan.After),
+            installed = applied.AlreadyInstalled,
+            backup,
+            before_sha256 = Atomic.Hash(plan.Before),
+            after_sha256 = Atomic.Hash(applied.Before),
+            checksum_valid = pe.Read32(pe.ChecksumOffset) == pe.Checksum(applied.Before),
+            sites = Getters.Select(g => new { g.Name, site = $"0x{g.Site:x}", stub = $"0x{g.StubRva:x}" }).ToArray(),
+        };
+    }
+
+    internal static object Describe(EorBoardGuardPlan plan)
+    {
+        var pe = new PeImage(plan.After);
+        return new
+        {
+            path = plan.Path,
+            before_sha256 = Atomic.Hash(plan.Before),
+            after_sha256 = Atomic.Hash(plan.After),
+            already_installed = plan.AlreadyInstalled,
+            installed = plan.InstalledAfter,
+            file_changed = !plan.Before.SequenceEqual(plan.After),
+            checksum_valid = pe.Read32(pe.ChecksumOffset) == pe.Checksum(plan.After),
+            sites = Getters.Select(g => new { g.Name, site = $"0x{g.Site:x}", stub = $"0x{g.StubRva:x}" }).ToArray(),
+        };
+    }
+}
+
+internal static class EorBoardPatchTests
+{
+    internal static object Run(string root)
+    {
+        var tests = new List<string>();
+        void Require(bool ok, string label) { if (!ok) throw new InvalidDataException("TEST FAILED: " + label); tests.Add(label); }
+        byte[] source = File.ReadAllBytes(Path.Combine(root, "runtime", "BFOClient.exe"));
+        byte[] guarded = EorBoardPatch.Patch(source, true);
+        var pe = new PeImage(guarded);
+        Require(EorBoardPatch.IsInstalled(guarded), "both EOR getter guards installed");
+        Require(pe.Read32(pe.ChecksumOffset) == pe.Checksum(guarded), "checksum valid after install");
+        Require(EorBoardPatch.Patch(guarded, true).SequenceEqual(guarded), "install idempotent");
+        // Verify index==0 reject bytes (85 F6 74) appear in both stubs.
+        foreach (int stubRva in new[] { EorBoardPatch.StubRva, EorBoardPatch.CommonStubRva })
+        {
+            byte[] stub = guarded.AsSpan(pe.Offset(stubRva, EorBoardPatch.StubReserve), EorBoardPatch.StubReserve).ToArray();
+            int idx = -1;
+            for (int i = 0; i < stub.Length - 2; i++) if (stub[i] == 0x85 && stub[i + 1] == 0xF6 && stub[i + 2] == 0x74) { idx = i; break; }
+            Require(idx > 0, $"index==0 underflow guard present at stub 0x{stubRva:x}");
+        }
+        // Verify RoundEndPatch NOP site 0x131AC4 was NOT wiped.
+        byte[] itemAssign = guarded.AsSpan(pe.Offset(RoundEndPatch.SiteResultItems, RoundEndPatch.SiteLength), RoundEndPatch.SiteLength).ToArray();
+        Require(!itemAssign.All(b => b == 0x90), "0x131AC4 game_result_item assignment preserved");
+        byte[] restored = EorBoardPatch.Patch(guarded, false);
+        var peR = new PeImage(restored);
+        Require(!EorBoardPatch.IsInstalled(restored), "guards restore cleanly");
+        Require(peR.Read32(peR.ChecksumOffset) == peR.Checksum(restored), "checksum valid after restore");
+        Require(EorBoardPatch.Patch(restored, false).SequenceEqual(restored), "restore idempotent");
+        Require(EorBoardPatch.Patch(restored, true).SequenceEqual(guarded), "reinstall roundtrip exact");
+        byte[] bad = (byte[])restored.Clone();
+        bad[peR.Offset(EorBoardPatch.CommonSite)] ^= 0xFF;
+        bool rejected = false;
+        try { EorBoardPatch.Patch(bad, true); } catch (InvalidDataException) { rejected = true; }
+        Require(rejected, "unknown common_row bytes rejected");
+        return new { success = true, tests };
     }
 }

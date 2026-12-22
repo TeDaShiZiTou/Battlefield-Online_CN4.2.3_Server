@@ -181,7 +181,7 @@ internal static partial class SelfTests
             var inv = new Inventory(root, Path.Combine(temp, "profiles.sqlite3"));
             Profile? profile = null;
             Test("Native VFS catalogue and defaults load without Python", () => {
-                Require(inv.Catalogue.Count == 625, "catalogue count");
+                Require(inv.Catalogue.Count == 637, "catalogue count");
                 profile = inv.ProfileFor("fixture"); Require(profile.State.kits.Count == 4 && profile.State.dresses.Count == 7, "default loadout");
             });
             Test("SQLite existing nickname account and legacy equipment preserved", () => {
@@ -215,7 +215,7 @@ internal static partial class SelfTests
                     Require(store.OpenItem(63, U32(source)).Status == 1, "cross-account package");
                 }
             });
-            Test("All 355 listed regular weapons and 209 armor activate equip and persist", () => {
+            Test("All 355 listed regular weapons and 221 armor activate equip and persist", () => {
                 var store = new Inventory(root, Path.Combine(temp, "all-equipment.sqlite3"));
                 FundShopFixture(store, 62);
                 int weapons = 0, armor = 0;
@@ -236,6 +236,7 @@ internal static partial class SelfTests
                     else
                     {
                         row = bought.State.dresses.Single(d => d.@class == clazz); row.army = (byte)item.Number("army");
+                        while (row.slots.Count < 8) row.slots.Add(0);
                         slot = item.Category2 - 100; kind = "dressinfo"; armor++;
                     }
                     row.slots[slot] = serial;
@@ -244,7 +245,7 @@ internal static partial class SelfTests
                     Require(saved.Body.SequenceEqual(Join(body, Bytes(0))), "equip acknowledgement");
                     Require(JsonSerializer.Serialize(saved.State) == JsonSerializer.Serialize(store.StateFor(62)), "equip reconnect");
                 }
-                Require(weapons == 355 && armor == 209, "ordinary equipment coverage");
+                Require(weapons == 355 && armor == 221, "ordinary equipment coverage");
                 Require(store.OpenItem(62, U32(999999)).Status == 1, "unowned activation");
             });
             Test("Native class-index wire alignment preserves original saved kits", () => {

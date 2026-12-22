@@ -25,7 +25,7 @@ internal static class FrameworkTests
         var parsed = JsonSerializer.Deserialize<Features>("{\"version\":1,\"disable_vsync\":true,\"disable_mouse_smoothing\":false}")!;
         Require(parsed.DisableVsync && !parsed.DisableMouseSmoothing, "embedded JSON dependency works");
         var inv = new Inventory(root);
-        Require(inv.Catalogue.Count == 625 && inv.Packages.Count == 25, "Framework deflate reader preserves all 625 items and 25 packages");
+        Require(inv.Catalogue.Count == 637 && inv.Packages.Count == 25, "Framework deflate reader preserves all 637 items and 25 packages");
         string[] arguments = ["", "plain", "space path", "狮子头", "quote\"inside", "trailing\\", "space trailing\\", "\\\"both"];
         IntPtr argv = CommandLineToArgvW("test.exe " + string.Join(" ", arguments.Select(Platform.QuoteArgument)), out int count);
         if (argv == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();

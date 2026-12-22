@@ -68,7 +68,7 @@ internal static partial class SelfTests
         test("Original catalogue coverage; EMPTY and currency SKUs are delisted without removing definitions", () => {
             var original = inv.TableAt(0x5668E, "item_info").Select(r => uint.Parse(r["item_code"])).Order().ToArray();
             Require(original.SequenceEqual(inv.Catalogue.Keys.Order()), "missing original definition");
-            Require(inv.Catalogue.Count == 625 && inv.ShopProducts.Count() == 613, "listing coverage");
+            Require(inv.Catalogue.Count == 637 && inv.ShopProducts.Count() == 625, "listing coverage");
             Require(new uint[] { 200320, 210320 }.All(c => !Inventory.IsShopListed(inv.Catalogue[c])), "EMPTY still listed");
             Require(inv.Catalogue.Values.Count(r => r.Code is >= 950010 and <= 950100) == 10 && !inv.ShopProducts.Any(r => r.Code is >= 950010 and <= 950100), "BP cash products");
             Require(new uint[] { 200330, 210330, 200340, 210340, 500360, 510360, 500380, 500490, 510490 }.All(c => inv.ShopProducts.Any(r => r.Code == c)), "valid gold or Stinger delisted");

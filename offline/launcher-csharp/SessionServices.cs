@@ -47,7 +47,18 @@ internal sealed partial class LobbySession
         PublishEconomy();
         return Join(output.ToArray());
     }
-    public void Close() { CloseLocalWallet(); Checkpoint(); loaded = false; LeaveCards(); }
+    public void Close()
+    {
+        CloseLocalWallet();
+        Checkpoint();
+        loaded = false;
+        LeaveCards();
+        if (hub != null && hub.IsLanHost && profile != null)
+        {
+            hub.Unregister(profile.Id, this, out var left);
+            pendingBroadcasts.AddRange(left);
+        }
+    }
     private void StopPlaytime() { Checkpoint(); loaded = false; }
     private void PublishEconomy()
     {
@@ -77,6 +88,7 @@ internal sealed partial class LobbySession
         {
             _ = Player; LobbyWire.Size(p, 0, 4); StopPlaytime();
             LeaveCards();
+            if (hub != null && hub.IsLanHost) pendingBroadcasts.AddRange(hub.LeaveRoom(Player.Id));
             room = null; active = "channel"; roundId = ""; roundResult = null; enchantSession.Remaining = 0;
             handoffs.Remove(Player.Id); ResetBots();
             // Reader 0x575BC6: u8. Enter-service dispatch 0x492BD5 maps 2
@@ -146,8 +158,18 @@ internal sealed partial class LobbySession
         {
             _ = Player; LobbyWire.Size(p, 4, 8);
             // Native 0x58888C -> 0x588031 reads a single Vector<RoomListItem>.
-            Send("packet_res_room_list", U32(0));
-            log(new { @event = "local_room_list_sent", count = 0 });
+            if (hub != null && hub.IsLanHost)
+            {
+                uint channel = hub.GetChannel(Player.Id);
+                var list = hub.RoomsInChannel(channel);
+                Send("packet_res_room_list", LobbyWire.RoomList(list));
+                log(new { @event = "local_room_list_sent", channel, count = list.Length });
+            }
+            else
+            {
+                Send("packet_res_room_list", U32(0));
+                log(new { @event = "local_room_list_sent", count = 0 });
+            }
         }
         else if (Is("packet_req_refresh"))
         {
@@ -161,8 +183,18 @@ internal sealed partial class LobbySession
         {
             _ = Player; LobbyWire.Size(p, 4, 8);
             // Native 0x58885D reads: Vector<LobbyUser>, u16, u16.
-            Send("packet_lobby_res_user_list", Join(U32(0), U16(0), U16(0)));
-            log(new { @event = "local_user_list_sent", count = 0 });
+            if (hub != null && hub.IsLanHost)
+            {
+                uint channel = hub.GetChannel(Player.Id);
+                var users = hub.ChannelUsers(channel);
+                Send("packet_lobby_res_user_list", LobbyWire.LobbyUsers(users));
+                log(new { @event = "local_user_list_sent", channel, count = users.Length });
+            }
+            else
+            {
+                Send("packet_lobby_res_user_list", Join(U32(0), U16(0), U16(0)));
+                log(new { @event = "local_user_list_sent", count = 0 });
+            }
         }
         else if (Is("packet_req_switch_to_infocenter"))
         {
