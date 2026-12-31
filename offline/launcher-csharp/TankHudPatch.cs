@@ -237,8 +237,16 @@ internal static class TankHudPatch
                 throw new InvalidDataException($"TankHudPatch not idempotent for {spec.EntryName}");
             byte[] rawPatched = Encoding.ASCII.GetBytes(patched);
             byte[] packed = EafsArchive.CompressZlibLevel9(rawPatched);
-            if (packed.Length > entry.CompSize)
-                throw new InvalidDataException($"slot overflow for {spec.EntryName}: {packed.Length} > {entry.CompSize}");
+            byte[] roundtripped;
+            using (var ms = new MemoryStream(packed, 2, packed.Length - 2, false))
+            using (var ds = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionMode.Decompress))
+            using (var outMs = new MemoryStream())
+            {
+                ds.CopyTo(outMs);
+                roundtripped = outMs.ToArray();
+            }
+            if (!roundtripped.SequenceEqual(rawPatched))
+                throw new InvalidDataException($"zlib roundtrip failed for {spec.EntryName}");
             string restored = PatchTweakText(patched, spec, false);
             if (!restored.Contains(ShowCam2, StringComparison.Ordinal) || restored.Contains(ShowCam2 + AddCam10, StringComparison.Ordinal))
                 throw new InvalidDataException($"restore failed for {spec.EntryName}");
@@ -246,7 +254,8 @@ internal static class TankHudPatch
                 throw new InvalidDataException($"CVMDefault restore failed for {spec.EntryName}");
             if ((spec.ReplaceCvmDefault || spec.InsertDefaultCvmAfter3PHud) && restored.Contains(Cvm3PHud1 + DefaultCvm10, StringComparison.Ordinal))
                 throw new InvalidDataException($"defaultCVM restore failed for {spec.EntryName}");
-            notes.Add($"{spec.EntryName}: packed={packed.Length}/{entry.CompSize}B");
+            string fitTag = packed.Length <= entry.CompSize ? "in-place" : "rebuild-required";
+            notes.Add($"{spec.EntryName}: packed={packed.Length}/{entry.CompSize}B ({fitTag})");
         }
         return notes;
     }

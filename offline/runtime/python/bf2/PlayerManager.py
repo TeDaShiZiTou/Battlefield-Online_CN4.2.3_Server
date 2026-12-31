@@ -219,14 +219,21 @@ class PlayerManager:
 		# last. A player may disappear between the snapshot and lookup.
 		indices = list(host.pmgr_getPlayers())
 		indices.sort()
-		following = []
-		wrapped = []
-		for playerIndex in indices:
-			if playerIndex > index: following.append(playerIndex)
-			else: wrapped.append(playerIndex)
-		for playerIndex in following + wrapped:
-			player = self.getPlayerByIndex(playerIndex)
+		# Find the first ID strictly above the cursor without building
+		# three temporary lists on every roster poll (Python 2.3).
+		size = len(indices)
+		lo, hi = 0, size
+		while lo < hi:
+			mid = (lo + hi) // 2
+			if indices[mid] <= index: lo = mid + 1
+			else: hi = mid
+		left = size
+		while left:
+			if lo == size: lo = 0
+			player = self.getPlayerByIndex(indices[lo])
 			if player is not None: return player
+			lo += 1
+			left -= 1
 		return None
 
 	def getNumberOfPlayersInTeam(self, team):

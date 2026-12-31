@@ -125,12 +125,27 @@ internal sealed partial class Inventory
     private static readonly string[] Classes = ["assault", "medic", "engineer", "antitank", "sniper", "support", "specops"];
     public Inventory(string root, string? database = null) { this.root = root; DbPath = database ?? Path.Combine(root, "save", "profiles.sqlite3"); }
 
+    // Callers name a table by its offset in the shipped script.vfs. Editing any
+    // table moves the ones after it, so look up the current offset by entry name.
+    private static readonly Dictionary<long, string> TableFiles = new()
+    {
+        [0x3DB5C] = "bfo_exp_level.csv", [0x3E0BC] = "bfo_exp_level_china.csv",
+        [0x46B58] = "bfo_game_info_taiwan.csv", [0x49803] = "bfo_gashapon_info_china.csv",
+        [0x5668E] = "bfo_item_info_china.csv", [0x60443] = "bfo_server_constant.csv",
+        [0x609B5] = "bfo_server_constant_china.csv", [0x626D0] = "bfo_shop_category_china.csv",
+        [0x651FF] = "bfo_use_item_script_china.csv", [0x65B95] = "bfo_weapon_info_china.csv",
+    };
+    private static long TableOffset(string scriptPath, long shipped) =>
+        TableFiles.TryGetValue(shipped, out var name)
+            ? EafsArchive.ReadDirectory(File.ReadAllBytes(scriptPath)).Entries.Single(e => e.Name == name).DataOffset
+            : throw new InvalidDataException("unknown script table offset 0x" + shipped.ToString("X"));
+
     public List<Dictionary<string, string>> TableAt(long offset, string table)
     {
         string privateScript = Path.Combine(root, "Data", "script.vfs");
         string scriptPath = File.Exists(privateScript) ? privateScript : Path.Combine(Directory.GetParent(root)!.FullName, "Data", "script.vfs");
         using var file = File.OpenRead(scriptPath);
-        file.Position = offset;
+        file.Position = TableOffset(scriptPath, offset);
         using var zip = new ZLibStream(file, CompressionMode.Decompress);
         using var reader = new StreamReader(zip, Encoding.Unicode, true);
         using var parser = new TextFieldParser(reader) { HasFieldsEnclosedInQuotes = true, TrimWhiteSpace = false };

@@ -90,7 +90,8 @@ if ($LASTEXITCODE -ne 0) { throw '运行环境不完整，请查看 check.json�
 ```text
 Battlefield-Online_CN4.2.3_Server/
 ├─ offline/
-│  ├─ launcher-csharp/       # C# 启动器、本地大厅、持久化、兼容补丁与测试
+│  ├─ hud-native/           # 可选 C++20 x86 原生 D3D9 帧率/负载浮窗 (bfol_hud.dll)
+│  ├─ launcher-csharp/       # C# 启动器、本地/局域网大厅、持久化、兼容补丁与测试
 │  │  └─ BfoLauncher.csproj  # .NET Framework 4.8 / x86 工程
 │  ├─ launcher-framework/   # CLR4 兼容层、依赖装载入口与框架检查
 │  ├─ runtime/python/bf2/   # 客户端内嵌 Python 模式、BOT、任务与统计脚本

@@ -904,20 +904,56 @@ internal static class FullsetCostumePatchTests
         Need(mainFemRestored.AsSpan(new PeImage(mainFemRestored).Offset(FemaleVoicePatch.VoHookRva, 6), 6).SequenceEqual(FemaleVoicePatch.OriginalVoHook), "VoiceMessages playSoldierVO original 6 bytes restored");
         Need(mainFemRestored.AsSpan(new PeImage(mainFemRestored).Offset(FemaleVoicePatch.RadioHookRva, 5), 5).SequenceEqual(FemaleVoicePatch.OriginalRadioHook), "VoiceMessages playRadioMessage original 5 bytes restored");
 
-        // Verify BotPerfPatch sound.con optimization + native 350m ai.vfs restoration
+        // Verify BotPerfPatch V2 (sound.con obstruction disable + cutoff, ai.vfs 350m, tweaks, BFO.AIDLL.dll)
         string settingsPath = Path.Combine(root, "runtime", "mods", "bfo", "settings.vfs");
         string aiPath = Path.Combine(root, "runtime", "mods", "bfo", "ai.vfs");
+        string aiDllPath = Path.Combine(root, "runtime", "BFO.AIDLL.dll");
+        string weaponsPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "weapons.vfs");
+        string soldiersPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "soldiers.vfs");
         byte[] settingsOrig = File.ReadAllBytes(settingsPath);
         byte[] aiOrig = File.ReadAllBytes(aiPath);
+        byte[] aiDllOrig = File.ReadAllBytes(aiDllPath);
         byte[] settingsPatched = BotPerfPatch.PatchSettingsVfs(settingsOrig, true);
         byte[] aiPatched = BotPerfPatch.PatchAiVfs(aiOrig, true);
-        Need(BotPerfPatch.IsSoundInstalled(settingsPatched), "BotPerfPatch sound.con installs cleanly");
-        Need(BotPerfPatch.PatchSettingsVfs(settingsPatched, true).SequenceEqual(settingsPatched), "BotPerfPatch sound.con is idempotent");
-        Need(!BotPerfPatch.IsSoundInstalled(BotPerfPatch.PatchSettingsVfs(settingsPatched, false)), "BotPerfPatch sound.con restores cleanly");
+        byte[] aiDllPatched = BotPerfPatch.PatchAiDll(aiDllOrig, true);
+        byte[] aiDllRestored = BotPerfPatch.PatchAiDll(aiDllPatched, false);
+        Need(BotPerfPatch.IsSoundInstalled(settingsPatched), "BotPerfPatch V2 sound.con installs cleanly");
+        Need(BotPerfPatch.PatchSettingsVfs(settingsPatched, true).SequenceEqual(settingsPatched), "BotPerfPatch V2 sound.con is idempotent");
+        string v1Sample = "vars.set sound-raylength 12\r\nsound.setProperty max-distance-cutoff 0.015\r\nrem === BFOL_PERF_V1 ===\r\nvars.set sound-obstruction-reuse-frames 4\r\nvars.set sound-obstruction-max-reuse-frames 12\r\n";
+        string v2FromV1 = BotPerfPatch.TransformSoundCon(v1Sample, true);
+        Need(v2FromV1.Contains("rem === BFOL_PERF_V2 ===") && !v2FromV1.Contains("BFOL_PERF_V1") && v2FromV1.Contains("vars.set sound-obstruction-disable 1") && v2FromV1.Contains("sound.setProperty max-distance-cutoff 0.05"), "BotPerfPatch upgrades V1 sound.con cleanly to V2");
+        Need(!BotPerfPatch.IsSoundInstalled(BotPerfPatch.PatchSettingsVfs(settingsPatched, false)), "BotPerfPatch V2 sound.con restores cleanly");
+        string v2RestoredSample = BotPerfPatch.TransformSoundCon(v2FromV1, false);
+        Need(v2RestoredSample.Contains("vars.set sound-raylength 17") && v2RestoredSample.Contains("sound.setProperty max-distance-cutoff 0.015") && !v2RestoredSample.Contains("sound-obstruction-disable"), "BotPerfPatch V2 sound.con restores raylength, cutoff, and removes V2 block");
         Need(BotPerfPatch.IsAiNativeView(aiPatched), "BotPerfPatch aidefaultmultiplayer.ai restores native 350m view distance");
         Need(BotPerfPatch.PatchAiVfs(aiPatched, true).SequenceEqual(aiPatched), "BotPerfPatch aidefaultmultiplayer.ai is idempotent");
         Need(BotPerfPatch.TransformAiDefault("aiSettings.setViewDistance 180", true) == "aiSettings.setViewDistance 350", "BotPerfPatch rewrites legacy 180m view distance back to native 350m");
         Need(BotPerfPatch.TransformAiDefault("aiSettings.setViewDistance 350", false) == "aiSettings.setViewDistance 350", "BotPerfPatch keeps native 350m view distance unchanged on restore");
+        string weapSample = "rem ObjectTemplate.castsDynamicShadow 1\r\nObjectTemplate.castsDynamicShadow 1\r\n";
+        string weapOn = BotPerfPatch.TransformWeaponTweak(weapSample, true);
+        Need(weapOn == "rem ObjectTemplate.castsDynamicShadow 1\r\nObjectTemplate.castsDynamicShadow 0\r\n", "BotPerfPatch weapon tweak disables shadow and preserves comments/CRLF");
+        Need(BotPerfPatch.TransformWeaponTweak(weapOn, false) == weapSample, "BotPerfPatch weapon tweak restores exactly");
+        string soldSample = "ObjectTemplate.castsDynamicShadow 1\nObjectTemplate.CullRadiusScale 2.5\nGeometryTemplate.setSubGeometryLodDistance 1 0 10\nGeometryTemplate.setSubGeometryLodDistance 1 1 20\n";
+        string soldOn = BotPerfPatch.TransformSoldierTweak(soldSample, true);
+        Need(soldOn == "ObjectTemplate.castsDynamicShadow 0\nObjectTemplate.CullRadiusScale 1.4\nGeometryTemplate.setSubGeometryLodDistance 1 0 6\nGeometryTemplate.setSubGeometryLodDistance 1 1 12\n", "BotPerfPatch soldier tweak applies shadow/cull/LOD and preserves LF");
+        Need(BotPerfPatch.TransformSoldierTweak(soldOn, false) == soldSample, "BotPerfPatch soldier tweak restores exactly");
+        Need(BotPerfPatch.IsAiDllNative(aiDllPatched), "BotPerfPatch V4 keeps BFO.AIDLL.dll at native 0.15 budget & queue");
+        Need(BotPerfPatch.PatchAiDll(aiDllPatched, true).SequenceEqual(aiDllPatched), "BotPerfPatch V4 AIDLL is idempotent");
+        Need(BotPerfPatch.IsAiDllNative(aiDllRestored), "BotPerfPatch V4 AIDLL stays native on restore");
+        var aiPeRestored = new PeImage(aiDllRestored);
+        Need(aiDllRestored.AsSpan(aiPeRestored.Offset(BotPerfPatch.AiQueueHookRva, BotPerfPatch.AiQueueHookLen), BotPerfPatch.AiQueueHookLen).SequenceEqual(BotPerfPatch.AiOriginalQueueHook), "AIDLL queue hook original bytes restored");
+        Need(System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(aiDllRestored.AsSpan(aiPeRestored.Offset(BotPerfPatch.AiBudgetDoubleRva, 8), 8)) == BotPerfPatch.AiBudgetOrigBits, "AIDLL budget double restored to 0.15");
+        var weapState = BotPerfPatch.FastCheckWeapons(weaponsPath);
+        var vehState = BotPerfPatch.FastCheckVehicles(Path.Combine(root, "runtime", "mods", "bfo", "objects", "vehicles.vfs"));
+        var soldState = BotPerfPatch.FastCheckSoldiers(soldiersPath);
+        byte[] bootOrig = File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "bootstrapper.vfs"));
+        byte[] bootPatched = BotPerfPatch.PatchBootstrapperVfs(bootOrig, true);
+        Need(BotPerfPatch.IsRagdollInstalled(bootPatched), "BotPerfPatch V3 bootstrapper.vfs init.con installs cleanly");
+        Need(BotPerfPatch.PatchBootstrapperVfs(bootPatched, true).SequenceEqual(bootPatched), "BotPerfPatch V3 init.con is idempotent");
+        Need(!BotPerfPatch.IsRagdollInstalled(BotPerfPatch.PatchBootstrapperVfs(bootPatched, false)), "BotPerfPatch V3 init.con restores cleanly");
+        string vehSample = "rem ObjectTemplate.castsDynamicShadow 1\r\nObjectTemplate.castsDynamicShadow 1\r\n";
+        string vehOn = BotPerfPatch.TransformVehicleTweak(vehSample, true);
+        Need(vehOn == "rem ObjectTemplate.castsDynamicShadow 1\r\nObjectTemplate.castsDynamicShadow 0\r\n" && BotPerfPatch.TransformVehicleTweak(vehOn, false) == vehSample, "BotPerfPatch V3 vehicle tweak round-trips cleanly");
 
         return new
         {
@@ -938,7 +974,15 @@ internal static class FullsetCostumePatchTests
             reload_local_vo_installed_on_disk = FemaleVoicePatch.IsReloadLocalVoInstalled(orig),
             squad_auto_leader_installed_on_disk = SquadAutoLeaderPatch.IsInstalled(orig),
             bot_perf_sound_installed_on_disk = BotPerfPatch.IsSoundInstalled(settingsOrig),
+            bot_perf_ragdoll_installed_on_disk = BotPerfPatch.IsRagdollInstalled(bootOrig),
             bot_perf_ai_native_view_on_disk = BotPerfPatch.IsAiNativeView(aiOrig),
+            bot_perf_ai_dll_installed_on_disk = BotPerfPatch.IsAiDllInstalled(aiDllOrig),
+            bot_perf_weapons_shadow_off_on_disk = weapState.Installed,
+            bot_perf_weapons_pending = weapState.Pending,
+            bot_perf_vehicles_shadow_off_on_disk = vehState.Installed,
+            bot_perf_vehicles_pending = vehState.Pending,
+            bot_perf_soldiers_installed_on_disk = soldState.Installed,
+            bot_perf_soldiers_pending = soldState.Pending,
         };
     }
 }

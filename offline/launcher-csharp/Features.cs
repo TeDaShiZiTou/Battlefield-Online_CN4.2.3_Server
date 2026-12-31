@@ -36,8 +36,8 @@ internal sealed record Features
     [JsonPropertyName("version")] public int Version { get; init; } = 1;
     [JsonPropertyName("disable_vsync")] public bool DisableVsync { get; init; }
     [JsonPropertyName("disable_mouse_smoothing")] public bool DisableMouseSmoothing { get; init; }
-    [JsonPropertyName("enable_vulkan")] public bool EnableVulkan { get; init; }
     [JsonPropertyName("enable_performance_mode")] public bool EnablePerformanceMode { get; init; }
+    [JsonPropertyName("show_gpu_hud")] public bool ShowGpuHud { get; init; } = true;
     [JsonPropertyName("network_mode")] public string NetworkMode { get; init; } = LanNetwork.ModeOffline;
     [JsonPropertyName("lan_host_ip")] public string LanHostIp { get; init; } = "";
     [JsonPropertyName("lan_lobby_port")] public int LanLobbyPort { get; init; } = LanNetwork.DefaultLobbyPort;
@@ -125,6 +125,21 @@ internal sealed class PeImage
 }
 internal static class NativeFeatures
 {
+    // Compare only immutable buffers. Never let worker threads write archives,
+    // touch the backup directory or reorder the transaction below.
+    internal static bool[] ChangedFiles(byte[][] before, byte[][] after, bool parallel)
+    {
+        if (before.Length != after.Length) throw new ArgumentException("Mismatched update lists");
+        bool[] changed = new bool[before.Length];
+        void Compare(int i) => changed[i] = !ReferenceEquals(before[i], after[i]) &&
+            !before[i].AsSpan().SequenceEqual(after[i]);
+        if (parallel && Environment.ProcessorCount >= 4 && before.Length > 1)
+            Parallel.For(0, before.Length, new ParallelOptions { MaxDegreeOfParallelism = 3 }, Compare);
+        else
+            for (int i = 0; i < before.Length; i++) Compare(i);
+        return changed;
+    }
+
     private static byte[] Hex(string s) => Platform.FromHex(s.Replace(" ", ""));
     private static byte[] Relative(byte[] opcode, int address, int destination) => Wire.Join(opcode, BitConverter.GetBytes(destination - address - opcode.Length - 4));
     public static readonly Patch[] Vsync = [new(0x94141, Hex("0fb696cc000000"), Hex("31d29090909090")), new(0x97830, Hex("8a442404"), Hex("31c09090")), new(0x93EF0, Hex("8a81cc000000"), Hex("31c090909090"))];
@@ -189,26 +204,67 @@ internal static class NativeFeatures
         string soldiersPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "soldiers.vfs");
         string settingsPath = Path.Combine(root, "runtime", "mods", "bfo", "settings.vfs");
         string aiPath = Path.Combine(root, "runtime", "mods", "bfo", "ai.vfs");
+        string bootPath = Path.Combine(root, "runtime", "mods", "bfo", "bootstrapper.vfs");
+        string aiDllPath = Path.Combine(root, "runtime", "BFO.AIDLL.dll");
+        string weaponsPath = Path.Combine(root, "runtime", "mods", "bfo", "objects", "weapons.vfs");
         byte[] commonBefore = File.ReadAllBytes(commonPath);
         byte[] commonAfter = FemaleVoicePatch.IsAssetsInstalled(commonBefore) ? commonBefore : FemaleVoicePatch.PatchCommonVfs(commonBefore, File.ReadAllBytes(soldiersPath));
         byte[] settingsBefore = File.ReadAllBytes(settingsPath);
         byte[] settingsAfter = BotPerfPatch.PatchSettingsVfs(settingsBefore, true);
         byte[] aiBefore = File.ReadAllBytes(aiPath);
         byte[] aiAfter = BotPerfPatch.PatchAiVfs(aiBefore, true);
-        var updates = plans.Select(p => (p.Path, p.Before, p.After))
+        byte[] bootBefore = File.ReadAllBytes(bootPath);
+        byte[] bootAfter = BotPerfPatch.PatchBootstrapperVfs(bootBefore, true);
+        byte[] aiDllBefore = File.ReadAllBytes(aiDllPath);
+        byte[] aiDllAfter = BotPerfPatch.PatchAiDll(aiDllBefore, true);
+        var weaponsPre = BotPerfPatch.FastCheckWeapons(weaponsPath);
+        var vehiclesPre = BotPerfPatch.FastCheckVehicles(vehiclesPath);
+        var soldiersPre = BotPerfPatch.FastCheckSoldiers(soldiersPath);
+        byte[]? weaponsBefore = null, weaponsAfter = null;
+        if (!weaponsPre.Installed)
+        {
+            weaponsBefore = File.ReadAllBytes(weaponsPath);
+            weaponsAfter = BotPerfPatch.PatchWeaponsVfs(weaponsBefore, true, out _);
+        }
+        byte[]? vehiclesBefore = null, vehiclesAfter = null;
+        if (!vehiclesPre.Installed)
+        {
+            vehiclesBefore = File.ReadAllBytes(vehiclesPath);
+            vehiclesAfter = BotPerfPatch.PatchVehiclesVfs(vehiclesBefore, true, out _);
+        }
+        byte[]? soldiersBefore = null, soldiersAfter = null;
+        if (!soldiersPre.Installed)
+        {
+            soldiersBefore = File.ReadAllBytes(soldiersPath);
+            soldiersAfter = BotPerfPatch.PatchSoldiersVfs(soldiersBefore, true, out _);
+        }
+        var updateList = plans.Select(p => (p.Path, p.Before, p.After))
             .Append((clientMemory.Path, clientMemory.Before, After: clientEquipAfter))
             .Append((Path: shaderPath, Before: shaderBefore, After: shaderAfter))
             .Append((Path: costumesPath, Before: costumesBefore, After: costumesAfter))
             .Append((Path: commonPath, Before: commonBefore, After: commonAfter))
             .Append((Path: settingsPath, Before: settingsBefore, After: settingsAfter))
-            .Append((Path: aiPath, Before: aiBefore, After: aiAfter)).ToArray();
+            .Append((Path: aiPath, Before: aiBefore, After: aiAfter))
+            .Append((Path: bootPath, Before: bootBefore, After: bootAfter))
+            .Append((Path: aiDllPath, Before: aiDllBefore, After: aiDllAfter)).ToList();
+        if (weaponsBefore != null && weaponsAfter != null)
+            updateList.Add((Path: weaponsPath, Before: weaponsBefore, After: weaponsAfter));
+        if (vehiclesBefore != null && vehiclesAfter != null)
+            updateList.Add((Path: vehiclesPath, Before: vehiclesBefore, After: vehiclesAfter));
+        if (soldiersBefore != null && soldiersAfter != null)
+            updateList.Add((Path: soldiersPath, Before: soldiersBefore, After: soldiersAfter));
+        var updates = updateList.ToArray();
         var applied = new List<(string Path, byte[] Before)>();
         try
         {
-            bool shaderChanged = !shaderBefore.SequenceEqual(shaderAfter);
-            foreach (var update in updates)
+            bool[] changed = ChangedFiles(updates.Select(u => u.Before).ToArray(),
+                updates.Select(u => u.After).ToArray(), features.EnablePerformanceMode);
+            bool shaderChanged = false;
+            for (int i = 0; i < updates.Length; i++)
             {
-                if (update.Before.SequenceEqual(update.After)) continue;
+                if (!changed[i]) continue;
+                var update = updates[i];
+                if (update.Path == shaderPath) shaderChanged = true;
                 string backup = Path.Combine(root, "evidence", "launcher-feature-backups", Path.GetFileName(update.Path) + "." + Atomic.Hash(update.Before) + ".bak");
                 if (!File.Exists(backup)) Atomic.Write(backup, update.Before);
                 else if (!File.ReadAllBytes(backup).SequenceEqual(update.Before)) throw new IOException("运行库备份校验失败。");
@@ -221,8 +277,8 @@ internal static class NativeFeatures
             object? stabilityDesc = mainPlanIdx >= 0 ? StabilityPatch.Describe(mainAfter) : null;
             object? femVoiceDesc = mainPlanIdx >= 0 ? FemaleVoicePatch.Describe(mainAfter, commonAfter) : null;
             object? squadLeaderDesc = mainPlanIdx >= 0 ? SquadAutoLeaderPatch.Describe(mainAfter) : null;
-            object botPerfDesc = BotPerfPatch.Describe(settingsAfter, aiAfter);
-            Atomic.Json(Path.Combine(root, "evidence", "launcher-features-applied.json"), new { settings = features, runtime_verified = false, implementation = "C#", files = Describe(plans), sm_alpha_test_fix = smAlphaTestDesc, fullset_costume_fix = fullsetDesc, fullset_equip_fix = FullsetEquipPatch.Describe(clientEquipAfter), skinned_mesh_shader_fix = SkinnedMeshShaderPatch.Describe(shaderAfter), cleared_shader_cache = clearedShaderCache, costume_alpha_mask_fix = CostumeAlphaMaskPatch.Describe(costumesAfter), tank_hud_fix = TankHudPatch.DescribeFile(vehiclesPath), stability_fix = stabilityDesc, female_voice_fix = femVoiceDesc, squad_auto_leader_fix = squadLeaderDesc, bot_perf_fix = botPerfDesc, client_memory = LargeAddressAwarePatch.Describe(clientMemory), client_ui_cleanup = ClientUiCleanupPatch.Describe(clientUi), eor_board_guard = EorBoardPatch.Describe(eorGuard), vulkan = VulkanMode.Describe(root, features.EnableVulkan) });
+            object botPerfDesc = BotPerfPatch.Describe(settingsAfter, aiAfter, aiDllAfter, BotPerfPatch.FastCheckWeapons(weaponsPath), BotPerfPatch.FastCheckSoldiers(soldiersPath), bootAfter, BotPerfPatch.FastCheckVehicles(vehiclesPath));
+            Atomic.Json(Path.Combine(root, "evidence", "launcher-features-applied.json"), new { settings = features, runtime_verified = false, implementation = "C#", files = Describe(plans), sm_alpha_test_fix = smAlphaTestDesc, fullset_costume_fix = fullsetDesc, fullset_equip_fix = FullsetEquipPatch.Describe(clientEquipAfter), skinned_mesh_shader_fix = SkinnedMeshShaderPatch.Describe(shaderAfter), cleared_shader_cache = clearedShaderCache, costume_alpha_mask_fix = CostumeAlphaMaskPatch.Describe(costumesAfter), tank_hud_fix = TankHudPatch.DescribeFile(vehiclesPath), stability_fix = stabilityDesc, female_voice_fix = femVoiceDesc, squad_auto_leader_fix = squadLeaderDesc, bot_perf_fix = botPerfDesc, client_memory = LargeAddressAwarePatch.Describe(clientMemory), client_ui_cleanup = ClientUiCleanupPatch.Describe(clientUi), eor_board_guard = EorBoardPatch.Describe(eorGuard) });
         }
         catch (Exception error)
         {

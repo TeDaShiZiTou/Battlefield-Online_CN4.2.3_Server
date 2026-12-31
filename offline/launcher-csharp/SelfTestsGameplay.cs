@@ -580,7 +580,13 @@ internal static partial class SelfTests
             var dfsTab = store.TableAt(0x626D0, "shop_category").SingleOrDefault(r => r["id"] == "39");
             Require(dfsTab != null && dfsTab["parent_id"] == "3" && dfsTab["name"] == "套装" && dfsTab["filter"].Contains("DFS"),
                 "DFS shop category tab missing");
-            uint[] hiddenCodes = [611600, 611610, 611620, 611630, 611640, 611650, 611660, 611670, 611680, 611690, 611700, 611710];
+            uint[] hiddenCodes = [611610, 611640, 611650, 611660, 611670, 611680, 611690, 611700, 611710];
+            uint[] deliberatelyUnlistedCodes = [611600, 611620, 611630];
+            foreach (uint code in deliberatelyUnlistedCodes)
+            {
+                Require(store.Catalogue.TryGetValue(code, out var hidden) && !Inventory.IsShopListed(hidden),
+                    $"deliberately hidden female costume should remain unlisted: {code}");
+            }
             var player = store.ProfileFor("hidden-costumes");
             foreach (uint code in hiddenCodes)
             {

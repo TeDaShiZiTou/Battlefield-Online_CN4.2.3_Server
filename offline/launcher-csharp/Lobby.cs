@@ -195,6 +195,8 @@ internal sealed partial class LobbySession
     // pendingKind names the request in the "no room" error; without it a broken
     // handler somewhere in the chain is impossible to locate.
     private uint pendingKind;
+    internal bool LoggedIn => profile != null;
+    internal byte[] TakeOutput() { var bytes = Join(output.ToArray()); output = []; return bytes; }
     internal object DiagnosticContext() => new
     {
         pending_kind = "0x" + pendingKind.ToString("x"),
@@ -249,7 +251,10 @@ internal sealed partial class LobbySession
         bool enabled = room != null && room.State == "starting" && room.Settings[2] != 0;
         // Map total population is capped at 100 (human + BOTs); independent of server-list metadata.
         int capacity = room == null ? 16 : Math.Min(Math.Max((int)room.Settings[5], 1), 100);
-        return $"enabled={(enabled ? 1 : 0)}\ncapacity={capacity}\nround={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000000 + (Platform.TickCount64 % 1000000)}\n";
+        string config = $"enabled={(enabled ? 1 : 0)}\ncapacity={capacity}\nround={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000000 + (Platform.TickCount64 % 1000000)}\n";
+        // Publish the plan with the round in the same atomic config write.
+        if (room == null) BotClassPlans.Prime();
+        return enabled && capacity >= 64 ? config + BotClassPlans.Consume() : config;
     }
     private void PeersAndStart()
     {
@@ -842,6 +847,20 @@ internal sealed class LobbyServer : IAsyncDisposable
         var session = new LobbySession(inventory, handoffs, Bots, Record, hub: hub, push: WriteFrameAsync, localIp: localIp, remoteIp: remoteIp);
         if (isLoopback) System.Threading.Volatile.Write(ref currentSession, session);
         Record(new { @event = "connected", remote = remoteIp?.ToString(), lan_host = isLanHost });
+        // One failed request or timer must not drop a logged-in player: keep the
+        // replies already built, record the fault and carry on. Login failures
+        // and broken framing still close the connection.
+        string lastFault = "";
+        byte[] Guarded(Func<byte[]> work)
+        {
+            try { return work(); }
+            catch (Exception e) when (session.LoggedIn)
+            {
+                if (lastFault != (lastFault = e.ToString()))
+                    Record(new { @event = "request_error", error = lastFault, context = session.DiagnosticContext() });
+                return session.TakeOutput();
+            }
+        }
         try
         {
             while (!stop.IsCancellationRequested)
@@ -855,7 +874,7 @@ internal sealed class LobbyServer : IAsyncDisposable
                     stop.Token.ThrowIfCancellationRequested();
                     if (!readTask.IsCompleted)
                     {
-                        byte[] timed = session.Pulse();
+                        byte[] timed = Guarded(session.Pulse);
                         if (timed.Length != 0) await WriteFrameAsync(timed, stop.Token);
                     }
                 }
@@ -866,14 +885,16 @@ internal sealed class LobbyServer : IAsyncDisposable
                 if (length > MaxPayload || length % 8 != 0) throw new InvalidDataException("invalid frame prefix");
                 var frame = new byte[length + 20]; prefix.CopyTo(frame, 0);
                 await Platform.ReadExactly(stream, frame, 4, frame.Length - 4, stop.Token);
-                byte[] response = session.Handle(Decode(frame));
+                var packet = Decode(frame);
+                byte[] response = Guarded(() => session.Handle(packet));
                 var broadcasts = session.DrainBroadcasts();
                 if (response.Length != 0) await WriteFrameAsync(response, stop.Token);
                 if (broadcasts.Count != 0) await LobbyHub.FlushAsync(broadcasts, stop.Token);
             }
         }
-        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or SocketException or OperationCanceledException or ObjectDisposedException)
+        catch (Exception e)
         {
+            // Catch everything: an escaped exception here would end the accept loop.
             if (!stop.IsCancellationRequested)
                 Record(new { @event = "connection_error", error = e.Message, remote = remoteIp?.ToString(), context = session.DiagnosticContext() });
         }
@@ -930,6 +951,48 @@ internal sealed class LobbyServer : IAsyncDisposable
             if (pending.Length > 0) await Task.WhenAll(pending);
         }
         finally { if (walletServer != null) await walletServer.DisposeAsync(); log?.Dispose(); stop.Dispose(); }
+    }
+}
+
+// One immutable pack per large match. Prepare during lobby time on the local
+// server pool; never queue work per spawn or wait for a worker in the game.
+internal static class BotClassPlans
+{
+    private static Task<string>? ready;
+    internal static void Prime()
+    {
+        if (System.Threading.Volatile.Read(ref ready) == null)
+            System.Threading.Interlocked.CompareExchange(ref ready, BuildAsync(), null);
+    }
+
+    internal static string Consume()
+    {
+        var previous = System.Threading.Interlocked.Exchange(ref ready, BuildAsync());
+        return previous?.Status == TaskStatus.RanToCompletion ? previous.Result : "";
+    }
+
+    // Separate team jobs share no random state. Publish both or neither;
+    // Consume must not block the client even when the pool is saturated.
+    private static async Task<string> BuildAsync()
+    {
+        var teams = await Task.WhenAll(Task.Run(BuildDeck), Task.Run(BuildDeck)).ConfigureAwait(false);
+        return $"deck1={teams[0]}\ndeck2={teams[1]}\n";
+    }
+
+    private static string BuildDeck()
+    {
+        var random = new Random(Guid.NewGuid().GetHashCode());
+        var cards = new char[52];
+        for (int start = 0; start < cards.Length; start += 4)
+        {
+            for (int i = 0; i < 4; i++) cards[start + i] = (char)('0' + i);
+            for (int i = 3; i > 0; i--)
+            {
+                int j = start + random.Next(i + 1);
+                (cards[start + i], cards[j]) = (cards[j], cards[start + i]);
+            }
+        }
+        return new string(cards);
     }
 }
 

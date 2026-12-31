@@ -26,7 +26,7 @@ internal static class Program
         // Must run before anything touches ProcessStartInfo: a parent that exports
         // both HTTPS_PROXY and https_proxy would otherwise abort every launch.
         ProcessEnvironment.CollapseDuplicateNames();
-        bool headless = args.Any(a => a is "--check" or "--self-test" or "--consistency-test" or "--verify-fixtures" or "--ui-test" or "--framework-test" or "--update-bot-names" or "--install-local-wallet" or "--install-shop-ui" or "--shop-audit" or "--wallet-http-test" or "--verify-bots" or "--install-gameplay-fixes" or "--install-ammo-hud" or "--install-spawn-weapon" or "--install-clothing" or "--restore-clothing" or "--install-weapon-enchants" or "--restore-weapon-enchants" or "--install-crash-dump" or "--restore-crash-dump" or "--swap-costume-teams" or "--restore-costume-teams" or "--swap-costume-all" or "--use-army-costume" or "--restore-army-costume" or "--probe-costume" or "--fix-eor-crash" or "--restore-eor-crash" or "--install-eor-guards" or "--restore-eor-guards" or "--eor-guard-test" or "--vulkan-test" or "--perf-test" or "--fullset-test" or "--install-fullset-fix" or "--restore-fullset-fix" or "--install-fullset-equip" or "--restore-fullset-equip" or "--install-shader-fix" or "--restore-shader-fix" or "--install-sm-alphatest" or "--restore-sm-alphatest" or "--install-tank-hud" or "--restore-tank-hud" or "--install-alpha-mask" or "--install-stability" or "--restore-stability" or "--install-fem-voice" or "--restore-fem-voice" or "--install-bot-perf" or "--restore-bot-perf" or "--install-squad-leader" or "--restore-squad-leader" or "--lan-test" or "--native-fragment-test" or "--atomic-write-test" or "--install-large-address-aware" or "--laa-test" or "--install-client-ui-cleanup" or "--restore-client-ui-cleanup");
+        bool headless = args.Any(a => a is "--check" or "--self-test" or "--consistency-test" or "--verify-fixtures" or "--ui-test" or "--framework-test" or "--update-bot-names" or "--install-local-wallet" or "--install-shop-ui" or "--shop-audit" or "--wallet-http-test" or "--verify-bots" or "--install-gameplay-fixes" or "--install-ammo-hud" or "--install-spawn-weapon" or "--install-clothing" or "--restore-clothing" or "--install-weapon-enchants" or "--restore-weapon-enchants" or "--install-crash-dump" or "--restore-crash-dump" or "--swap-costume-teams" or "--restore-costume-teams" or "--swap-costume-all" or "--use-army-costume" or "--restore-army-costume" or "--probe-costume" or "--fix-eor-crash" or "--restore-eor-crash" or "--install-eor-guards" or "--restore-eor-guards" or "--eor-guard-test" or "--perf-test" or "--fullset-test" or "--install-fullset-fix" or "--restore-fullset-fix" or "--install-fullset-equip" or "--restore-fullset-equip" or "--install-shader-fix" or "--restore-shader-fix" or "--install-sm-alphatest" or "--restore-sm-alphatest" or "--install-tank-hud" or "--restore-tank-hud" or "--install-alpha-mask" or "--install-stability" or "--restore-stability" or "--install-fem-voice" or "--restore-fem-voice" or "--install-bot-perf" or "--restore-bot-perf" or "--install-squad-leader" or "--restore-squad-leader" or "--lan-test" or "--native-fragment-test" or "--atomic-write-test" or "--install-large-address-aware" or "--laa-test" or "--install-client-ui-cleanup" or "--restore-client-ui-cleanup");
         string? report = args.Contains("--report") ? args.ElementAtOrDefault(Array.IndexOf(args, "--report") + 1) : null;
         try
         {
@@ -58,7 +58,6 @@ internal static class Program
                 else if (args.Contains("--install-eor-guards")) result = EorBoardPatch.Install(root, true);
                 else if (args.Contains("--restore-eor-guards")) result = EorBoardPatch.Install(root, false);
                 else if (args.Contains("--eor-guard-test")) result = EorBoardPatchTests.Run(root);
-                else if (args.Contains("--vulkan-test")) result = VulkanModeTests.Run();
                 else if (args.Contains("--perf-test")) result = PerformanceModeTests.Run();
                 else if (args.Contains("--fullset-test")) result = FullsetCostumePatchTests.Run(root);
                 else if (args.Contains("--install-fullset-fix")) result = FullsetCostumePatch.Install(root, true);
@@ -109,8 +108,8 @@ internal static class Program
                 {
                     LaunchPreflight.Validate(root);
                     string clientPath = Path.Combine(root, "runtime", "BFOClient.exe");
-                    var options = Features.Load(root); var plans = NativeFeatures.Prepare(root, options); VulkanMode.Validate(root, options.EnableVulkan); var clientMemory = LargeAddressAwarePatch.Prepare(clientPath); var clientUi = ClientUiCleanupPatch.Prepare(clientPath); var eorGuard = EorBoardPatch.Prepare(clientPath); var mainBytes = File.ReadAllBytes(Path.Combine(root, "runtime", "BFO.MainDLL.dll")); var rendBytes = File.ReadAllBytes(Path.Combine(root, "runtime", "BFO.RendDX9.dll")); var smAlphaTestFix = SkinnedMeshAlphaTestPatch.Describe(rendBytes); var fullsetFix = FullsetCostumePatch.Describe(mainBytes); var fullsetEquipFix = FullsetEquipPatch.Describe(File.ReadAllBytes(clientPath)); var shaderFix = SkinnedMeshShaderPatch.Describe(File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "shaders.vfs"))); var alphaMaskFix = CostumeAlphaMaskPatch.Describe(File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "objects", "costumes.vfs"))); var tankHudFix = TankHudPatch.DescribeFile(Path.Combine(root, "runtime", "mods", "bfo", "objects", "vehicles.vfs")); var stabilityFix = StabilityPatch.Describe(mainBytes); var femVoiceFix = FemaleVoicePatch.Describe(mainBytes, File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "common.vfs"))); var squadLeaderFix = SquadAutoLeaderPatch.Describe(mainBytes); var botPerfFix = BotPerfPatch.Describe(File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "settings.vfs")), File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "ai.vfs"))); var inv = new Inventory(root);
-                    result = new { success = true, implementation = "C#", external_python_required = false, self_contained = Platform.SelfContained, target_framework = Platform.TargetFramework, root, prerequisites = "passed", options, catalogue_count = inv.Catalogue.Count, package_count = inv.Packages.Count, enchantable_count = inv.EnchantableCount, coupon_count = inv.CouponCount, files = NativeFeatures.Describe(plans), sm_alpha_test_fix = smAlphaTestFix, fullset_costume_fix = fullsetFix, fullset_equip_fix = fullsetEquipFix, skinned_mesh_shader_fix = shaderFix, costume_alpha_mask_fix = alphaMaskFix, tank_hud_fix = tankHudFix, stability_fix = stabilityFix, female_voice_fix = femVoiceFix, squad_auto_leader_fix = squadLeaderFix, bot_perf_fix = botPerfFix, client_memory = LargeAddressAwarePatch.Describe(clientMemory), client_ui_cleanup = ClientUiCleanupPatch.Describe(clientUi), eor_board_guard = EorBoardPatch.Describe(eorGuard), vulkan = VulkanMode.Describe(root, options.EnableVulkan), performance_mode = PerformanceMode.Describe(options.EnablePerformanceMode), game_started = false, service_started = false };
+                    var options = Features.Load(root); var plans = NativeFeatures.Prepare(root, options); var clientMemory = LargeAddressAwarePatch.Prepare(clientPath); var clientUi = ClientUiCleanupPatch.Prepare(clientPath); var eorGuard = EorBoardPatch.Prepare(clientPath); var mainBytes = File.ReadAllBytes(Path.Combine(root, "runtime", "BFO.MainDLL.dll")); var rendBytes = File.ReadAllBytes(Path.Combine(root, "runtime", "BFO.RendDX9.dll")); var smAlphaTestFix = SkinnedMeshAlphaTestPatch.Describe(rendBytes); var fullsetFix = FullsetCostumePatch.Describe(mainBytes); var fullsetEquipFix = FullsetEquipPatch.Describe(File.ReadAllBytes(clientPath)); var shaderFix = SkinnedMeshShaderPatch.Describe(File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "shaders.vfs"))); var alphaMaskFix = CostumeAlphaMaskPatch.Describe(File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "objects", "costumes.vfs"))); var tankHudFix = TankHudPatch.DescribeFile(Path.Combine(root, "runtime", "mods", "bfo", "objects", "vehicles.vfs")); var stabilityFix = StabilityPatch.Describe(mainBytes); var femVoiceFix = FemaleVoicePatch.Describe(mainBytes, File.ReadAllBytes(Path.Combine(root, "runtime", "mods", "bfo", "common.vfs"))); var squadLeaderFix = SquadAutoLeaderPatch.Describe(mainBytes); var botPerfFix = BotPerfPatch.DescribePaths(root); var inv = new Inventory(root);
+                    result = new { success = true, implementation = "C#", external_python_required = false, self_contained = Platform.SelfContained, target_framework = Platform.TargetFramework, root, prerequisites = "passed", options, catalogue_count = inv.Catalogue.Count, package_count = inv.Packages.Count, enchantable_count = inv.EnchantableCount, coupon_count = inv.CouponCount, files = NativeFeatures.Describe(plans), sm_alpha_test_fix = smAlphaTestFix, fullset_costume_fix = fullsetFix, fullset_equip_fix = fullsetEquipFix, skinned_mesh_shader_fix = shaderFix, costume_alpha_mask_fix = alphaMaskFix, tank_hud_fix = tankHudFix, stability_fix = stabilityFix, female_voice_fix = femVoiceFix, squad_auto_leader_fix = squadLeaderFix, bot_perf_fix = botPerfFix, client_memory = LargeAddressAwarePatch.Describe(clientMemory), client_ui_cleanup = ClientUiCleanupPatch.Describe(clientUi), eor_board_guard = EorBoardPatch.Describe(eorGuard), performance_mode = PerformanceMode.Describe(options.EnablePerformanceMode), game_started = false, service_started = false };
                 }
                 if (report != null) Atomic.Json(report, result);
                 Console.WriteLine(JsonSerializer.Serialize(result)); return result is ConsistencyReport { success: false } ? 1 : 0;
@@ -143,7 +142,7 @@ internal sealed class LauncherWindow : Form
     private readonly string root;
     private readonly CheckBox vsync = new() { Text = "禁用垂直同步", AutoSize = true };
     private readonly CheckBox mouse = new() { Text = "禁用鼠标平滑（即时 X/Y 输入）", AutoSize = true };
-    private readonly CheckBox vulkan = new() { Text = "启用 Vulkan (DXVK)", AutoSize = true };
+    private readonly CheckBox hud = new() { Text = "显示帧率与负载", AutoSize = true };
     private readonly Button lanButton = new() { Name = "LanSettingsButton", Text = "联机设置" };
     private readonly Button start = new() { Name = "StartGameButton", Text = "启动游戏" };
     private readonly Button end = new() { Text = "结束游戏", Enabled = false };
@@ -184,8 +183,8 @@ internal sealed class LauncherWindow : Form
         frame.Controls.Add(new Label { Text = "启动设置", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font(Font, FontStyle.Bold), Margin = Padding.Empty }, 0, 2);
         var switches = Row(-1, -1, -1);
-        switches.Controls.Add(vsync, 0, 0); switches.Controls.Add(mouse, 1, 0); switches.Controls.Add(vulkan, 2, 0);
-        foreach (var control in new[] { vsync, mouse, vulkan }) { control.Anchor = AnchorStyles.Left; control.Margin = Padding.Empty; control.UseVisualStyleBackColor = false; control.BackColor = Color.White; }
+        switches.Controls.Add(vsync, 0, 0); switches.Controls.Add(mouse, 1, 0); switches.Controls.Add(hud, 2, 0);
+        foreach (var control in new[] { vsync, mouse, hud }) { control.Anchor = AnchorStyles.Left; control.Margin = Padding.Empty; control.UseVisualStyleBackColor = false; control.BackColor = Color.White; }
         frame.Controls.Add(switches, 0, 3);
         state.ForeColor = Color.FromArgb(69, 92, 112); state.BackColor = Color.FromArgb(246, 248, 250); state.Padding = new Padding(8, 0, 8, 0); state.Margin = new Padding(0, 4, 0, 4);
         frame.Controls.Add(state, 0, 4);
@@ -203,9 +202,9 @@ internal sealed class LauncherWindow : Form
         frame.Controls.Add(new Label { Text = Program.Copyright, Dock = DockStyle.Fill, Font = new Font(Font.FontFamily, 8.5f),
             TextAlign = ContentAlignment.BottomLeft, ForeColor = Color.FromArgb(144, 151, 161), Margin = Padding.Empty }, 0, 6);
         Controls.Add(frame);
-        var options = Features.Load(root); lanOptions = options; vsync.Checked = options.DisableVsync; mouse.Checked = options.DisableMouseSmoothing; vulkan.Checked = options.EnableVulkan; loading = false;
+        var options = Features.Load(root); lanOptions = options; vsync.Checked = options.DisableVsync; mouse.Checked = options.DisableMouseSmoothing; hud.Checked = options.ShowGpuHud; loading = false;
         RefreshLanLabel();
-        vsync.CheckedChanged += (_, _) => Save(); mouse.CheckedChanged += (_, _) => Save(); vulkan.CheckedChanged += (_, _) => Save();
+        vsync.CheckedChanged += (_, _) => Save(); mouse.CheckedChanged += (_, _) => Save(); hud.CheckedChanged += (_, _) => Save();
         start.Click += async (_, _) => await StartGame();
         end.Click += (_, _) => { if (MessageBox.Show(this, "结束本次启动的游戏？未完成的对局会中断。", Text, MessageBoxButtons.YesNo) == DialogResult.Yes) Stop(); };
         FormClosing += (_, e) =>
@@ -253,7 +252,7 @@ internal sealed class LauncherWindow : Form
         RefreshLanLabel();
         Save();
     }
-    private Features Selected() => lanOptions with { DisableVsync = vsync.Checked, DisableMouseSmoothing = mouse.Checked, EnableVulkan = vulkan.Checked };
+    private Features Selected() => lanOptions with { DisableVsync = vsync.Checked, DisableMouseSmoothing = mouse.Checked, ShowGpuHud = hud.Checked };
     private void Save()
     {
         if (loading) return;
@@ -266,7 +265,7 @@ internal sealed class LauncherWindow : Form
         if (session != null) return;
         var options = Selected();
         try { options.Save(root); } catch (Exception e) { MessageBox.Show(this, e.Message, "选项保存失败"); return; }
-        start.Enabled = vsync.Enabled = mouse.Enabled = vulkan.Enabled = lanButton.Enabled = false; end.Enabled = true;
+        start.Enabled = vsync.Enabled = mouse.Enabled = hud.Enabled = lanButton.Enabled = false; end.Enabled = true;
         session = new(); var token = session.Token;
         var progress = new Progress<string>(s => state.Text = s);
         try { await Task.Run(() => GameLaunch.Run(root, options, s => ((IProgress<string>)progress).Report(s), token)); }
@@ -281,7 +280,7 @@ internal sealed class LauncherWindow : Form
         }
         finally
         {
-            session.Dispose(); session = null; start.Enabled = vsync.Enabled = mouse.Enabled = vulkan.Enabled = lanButton.Enabled = true; end.Enabled = false;
+            session.Dispose(); session = null; start.Enabled = vsync.Enabled = mouse.Enabled = hud.Enabled = lanButton.Enabled = true; end.Enabled = false;
             if (closing) Close();
         }
     }

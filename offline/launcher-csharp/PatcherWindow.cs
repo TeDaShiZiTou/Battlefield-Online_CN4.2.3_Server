@@ -252,8 +252,8 @@ internal sealed class PatcherWindow : Form
     private readonly Func<string, CancellationToken, Task<int>> videoRunner;
     private readonly CheckBox vsync = new() { Name = "DisableVsync", Text = "禁用垂直同步", AutoSize = false };
     private readonly CheckBox mouse = new() { Name = "DisableMouseSmoothing", Text = "禁用鼠标平滑", AutoSize = false };
-    private readonly CheckBox vulkan = new() { Name = "EnableVulkan", Text = "启用 Vulkan (DXVK)", AutoSize = false };
     private readonly CheckBox performance = new() { Name = "EnablePerformanceMode", Text = "性能与高DPI优化", AutoSize = false };
+    private readonly CheckBox hud = new() { Name = "ShowGpuHud", Text = "显示帧率与负载", AutoSize = false };
     private readonly ModePlateButton modeButton = new();
     private Features lanOptions = new();
     private string statusText = "准备就绪";
@@ -268,8 +268,8 @@ internal sealed class PatcherWindow : Form
     internal bool VideoActive => videoSession != null;
     internal CheckBox Vsync => vsync;
     internal CheckBox MouseSmoothing => mouse;
-    internal CheckBox Vulkan => vulkan;
     internal CheckBox Performance => performance;
+    internal CheckBox Hud => hud;
     internal ModePlateButton ModeButton => modeButton;
     internal PatcherButton StartButton => start;
     internal string StatusText => statusText;
@@ -300,11 +300,11 @@ internal sealed class PatcherWindow : Form
             SizeMode = PictureBoxSizeMode.Zoom, TabStop = false,
             AccessibleName = "战地风云 Online 宣传图：" + Credit };
         Controls.Add(panel);
-        vsync.Bounds = new Rectangle(198, 493, 174, 32);
-        mouse.Bounds = new Rectangle(386, 493, 174, 32);
-        vulkan.Bounds = new Rectangle(198, 533, 178, 32);
-        performance.Bounds = new Rectangle(386, 533, 174, 32);
-        foreach (var box in new[] { vsync, mouse, vulkan, performance })
+        vsync.Bounds = new Rectangle(198, 490, 174, 28);
+        mouse.Bounds = new Rectangle(386, 490, 174, 28);
+        performance.Bounds = new Rectangle(198, 530, 174, 28);
+        hud.Bounds = new Rectangle(386, 530, 174, 28);
+        foreach (var box in new[] { vsync, mouse, performance, hud })
         {
             box.ForeColor = Color.FromArgb(230, 230, 217); box.BackColor = Color.Transparent;
             box.Font = new Font(Font.FontFamily, 10f); box.Cursor = Cursors.Hand;
@@ -338,16 +338,18 @@ internal sealed class PatcherWindow : Form
         tips.SetToolTip(settings, "打开原版画面设置；点击“好”保存，取消不修改。游戏运行时不可更改。");
         tips.SetToolTip(check, "只读检查单机运行文件和两个开关补丁，不下载、不覆盖文件。");
         tips.SetToolTip(vsync, "禁用实际 D3D9 垂直同步，下次启动生效。");
+        tips.SetToolTip(hud, "使用游戏原生帧率显示，启动器独立采集 CPU / GPU 负载。独占全屏可能遮挡负载浮窗。");
         tips.SetToolTip(mouse, "禁用实际鼠标平滑，下次启动生效。");
-        tips.SetToolTip(vulkan, "启用 DXVK 3.2.1 将 D3D9 转译为 Vulkan，日志输出至 offline\\evidence\\dxvk\\BFOClient_d3d9.log，下次启动生效。");
         tips.SetToolTip(performance, "启用高 DPI 防模糊（HIGHDPIAWARE）、禁用 DX9 全屏优化、高于正常进程优先级，并关闭 Win11 电源节流与计时器精度限制（保护游戏原生 timeBeginPeriod(1)），下次启动生效。");
         tips.SetToolTip(modeButton, "点击切换单机模式、房主建房或加入好友 Radmin VPN / 局域网房间。");
         var options = Features.Load(root);
         lanOptions = options;
-        vsync.Checked = options.DisableVsync; mouse.Checked = options.DisableMouseSmoothing; vulkan.Checked = options.EnableVulkan; performance.Checked = options.EnablePerformanceMode;
+        vsync.Checked = options.DisableVsync; mouse.Checked = options.DisableMouseSmoothing; performance.Checked = options.EnablePerformanceMode;
+        hud.Checked = options.ShowGpuHud;
+        UpdateEnabled();
         RefreshModeButton();
         loading = false;
-        vsync.CheckedChanged += (_, _) => Save(); mouse.CheckedChanged += (_, _) => Save(); vulkan.CheckedChanged += (_, _) => Save(); performance.CheckedChanged += (_, _) => Save();
+        foreach (var option in new[] { vsync, mouse, performance, hud }) option.CheckedChanged += (_, _) => Save();
         FormClosing += OnClosing;
         close.BringToFront(); minimize.BringToFront();
         ResumeLayout(false);
@@ -398,7 +400,7 @@ internal sealed class PatcherWindow : Form
         RefreshModeButton();
         Save();
     }
-    private Features Selected() => lanOptions with { DisableVsync = vsync.Checked, DisableMouseSmoothing = mouse.Checked, EnableVulkan = vulkan.Checked, EnablePerformanceMode = performance.Checked };
+    private Features Selected() => lanOptions with { DisableVsync = vsync.Checked, DisableMouseSmoothing = mouse.Checked, EnablePerformanceMode = performance.Checked, ShowGpuHud = hud.Checked };
     private void Save()
     {
         if (loading) return;
@@ -441,7 +443,11 @@ internal sealed class PatcherWindow : Form
         session = new CancellationTokenSource();
         var active = session;
         UpdateEnabled(); stopMenu.Enabled = true;
-        var progress = new Progress<string>(text => { if (!IsDisposed) statusText = text; });
+        var progress = new Progress<string>(text => {
+            if (IsDisposed || session != active) return;
+            statusText = text;
+            if (text.StartsWith("CPU ", StringComparison.Ordinal)) Text = "Battlefield Online  |  " + text;
+        });
         try { await Task.Run(() => runner(root, options, s => ((IProgress<string>)progress).Report(s), active.Token)); }
         catch (OperationCanceledException) when (active.IsCancellationRequested) { statusText = "本次游戏及本地服务已结束"; }
         catch (Exception e)
@@ -457,6 +463,7 @@ internal sealed class PatcherWindow : Form
         }
         finally
         {
+            Text = "GameLauncher | Battlefield Online";
             active.Dispose(); session = null;
             UpdateEnabled(); stopMenu.Enabled = false;
             if (closing) Close();
@@ -472,7 +479,6 @@ internal sealed class PatcherWindow : Form
             await Task.Run(() => {
                 LaunchPreflight.Validate(root);
                 NativeFeatures.Prepare(root, selected);
-                VulkanMode.Validate(root, selected.EnableVulkan);
                 string clientPath = Path.Combine(root, "runtime", "BFOClient.exe");
                 LargeAddressAwarePatch.Prepare(clientPath);
                 ClientUiCleanupPatch.Prepare(clientPath);
@@ -483,8 +489,12 @@ internal sealed class PatcherWindow : Form
         catch (Exception e) { statusText = "检查失败：" + e.Message; MessageBox.Show(this, e.Message, "文件检查失败"); }
         finally { checking = false; UpdateEnabled(); }
     }
-    private void UpdateEnabled() => start.Enabled = check.Enabled = settings.Enabled = vsync.Enabled = mouse.Enabled = vulkan.Enabled = performance.Enabled = modeButton.Enabled
-        = session == null && videoSession == null && !checking;
+    private void UpdateEnabled()
+    {
+        bool ready = session == null && videoSession == null && !checking;
+        start.Enabled = check.Enabled = settings.Enabled = vsync.Enabled = mouse.Enabled = performance.Enabled = modeButton.Enabled = ready;
+        hud.Enabled = ready;
+    }
 
     internal async Task OpenVideoOptions()
     {
@@ -569,13 +579,9 @@ internal static class PatcherSkinTests
         Require(controls.Single(c => c.Name == "LocalVersion").Text == "当前版本：4.2.3", "version label contains only the client version; offline-mode badge retained separately");
         var switchesArea = new Rectangle((int)(180 * scale), (int)(480 * scale), (int)(382 * scale), (int)(102 * scale));
         Require(controls.OfType<CheckBox>().All(c => c.Parent == form && switchesArea.Contains(c.Bounds)), "all real switches moved outside banner into former status area");
-        Require(Math.Abs(form.Performance.Left - form.MouseSmoothing.Left) <= 1 && Math.Abs(form.Performance.Top - form.Vulkan.Top) <= 1, "2x2 checkbox grid aligned cleanly");
-        Require(!form.Vsync.Bounds.IntersectsWith(form.MouseSmoothing.Bounds)
-            && !form.Vsync.Bounds.IntersectsWith(form.Vulkan.Bounds)
-            && !form.Vsync.Bounds.IntersectsWith(form.Performance.Bounds)
-            && !form.MouseSmoothing.Bounds.IntersectsWith(form.Vulkan.Bounds)
-            && !form.MouseSmoothing.Bounds.IntersectsWith(form.Performance.Bounds)
-            && !form.Vulkan.Bounds.IntersectsWith(form.Performance.Bounds), "lower 2x2 switches do not overlap");
+        var boxes = controls.OfType<CheckBox>().ToArray();
+        Require(boxes.Select(c => c.Left).Distinct().Count() == 2 && boxes.Select(c => c.Top).Distinct().Count() == 2, "2x2 checkbox grid aligned cleanly");
+        Require(boxes.All(a => boxes.All(b => a == b || !a.Bounds.IntersectsWith(b.Bounds))), "four switches do not overlap");
         Require(!controls.Any(c => c.Name is "OfflineCredit" or "OfflinePanel"), "old banner placeholder removed");
         var banner = (PictureBox)controls.Single(c => c.Name == "PromoBanner");
         Require(ReferenceEquals(banner.Image, PatcherArt.Named("PromoBanner")) && banner.Image.Width > 900 && banner.Image.Height > 400,
@@ -604,9 +610,9 @@ internal static class PatcherSkinTests
         Require(Math.Abs(banner.Left - 55 * scale) < 2 && Math.Abs(banner.Top - 215 * scale) < 2
             && Math.Abs(banner.Width - 672 * scale) < 2 && Math.Abs(banner.Height - 253 * scale) < 2,
             "promo artwork confined to original middle area");
-        Require(!banner.Bounds.IntersectsWith(form.Vsync.Bounds) && !banner.Bounds.IntersectsWith(form.MouseSmoothing.Bounds) && !banner.Bounds.IntersectsWith(form.Vulkan.Bounds) && !banner.Bounds.IntersectsWith(form.Performance.Bounds),
+        Require(boxes.All(c => !banner.Bounds.IntersectsWith(c.Bounds)),
             "lower launch options never cover promo artwork");
-        Require(controls.OfType<CheckBox>().Select(c => c.Text).Order().SequenceEqual(new[] { "禁用垂直同步", "禁用鼠标平滑", "启用 Vulkan (DXVK)", "性能与高DPI优化" }.Order()), "four real switches");
+        Require(boxes.Select(c => c.Text).Order().SequenceEqual(new[] { "禁用垂直同步", "禁用鼠标平滑", "性能与高DPI优化", "显示帧率与负载" }.Order()), "four native switches");
         Require(form.StartButton.Text == "启动游戏" && form.StartButton.Green, "green offline start button");
         Require(!form.SessionActive && !form.Visible, "constructing window never starts game or listener");
         foreach (var c in controls.Where(c => c is Button or CheckBox))
@@ -659,6 +665,22 @@ internal static class PatcherSkinTests
             var psi = PatcherVideoOptions.StartInfo(helper);
             Require(psi.WorkingDirectory == Path.Combine(temp, "runtime") && !psi.UseShellExecute && psi.EnvironmentVariables["__COMPAT_LAYER"] == "RunAsInvoker", "native settings runtime directory and no elevation");
             string video = Path.Combine(temp, "video.con"); File.WriteAllText(video, "keep-2560x1440-ultra");
+            string settingsPath = Path.Combine(temp, "launcher-settings.json");
+            File.WriteAllText(settingsPath, @"{""enable_vulkan"":true,""enable_gpu_enhanced"":true,""show_gpu_hud"":false}");
+            var migrated = Features.Load(temp);
+            migrated.Save(temp);
+            var migratedText = File.ReadAllText(settingsPath);
+            Require(!migrated.ShowGpuHud && !migratedText.Contains("enable_vulkan") && !migratedText.Contains("enable_gpu_enhanced"), "legacy options removed, HUD off preserved");
+            string argsOff = GameLaunch.Arguments(temp, "127.0.0.1", 4500, false).Last();
+            string argsOn = GameLaunch.Arguments(temp, "127.0.0.1", 4500, true).Last();
+            Require(!argsOff.Contains("drawFps") && argsOn == argsOff + " +renderer.drawFps 1", "native FPS fallback command when bfol_hud.dll absent");
+            Directory.CreateDirectory(Path.Combine(temp, "runtime"));
+            File.WriteAllBytes(Path.Combine(temp, "runtime", "bfol_hud.dll"), new byte[] { 0x4D, 0x5A });
+            string argsWithDll = GameLaunch.Arguments(temp, "127.0.0.1", 4500, true).Last();
+            Require(!argsWithDll.Contains("drawFps"), "duplicate raw drawFps omitted when bfol_hud.dll present");
+            Require(NativeLoadHud.LoadMeter.Match("pid_42_luid_1_engtype_3D", "pid_42_")
+                && !NativeLoadHud.LoadMeter.Match("pid_420_luid_1_engtype_3D", "pid_42_")
+                && !NativeLoadHud.LoadMeter.Match("pid_42_luid_1_engtype_Copy", "pid_42_"), "GPU meter isolates client PID and 3D engines");
             new Features { NetworkMode = LanNetwork.ModeHost, LanHostIp = "26.1.2.3", LanLobbyPort = 4501, LanGamePort = 16568 }.Save(temp);
             using (var lanDialog = new LanSettingsDialog(Features.Load(temp)))
             {
@@ -676,14 +698,20 @@ internal static class PatcherSkinTests
             Require(harness.ModeButton.Text == "房主联机" && harness.ModeButton.ModeKey == LanNetwork.ModeHost, "left mode plate reflects host mode");
             foreach (bool v in new[] { true, false })
                 foreach (bool m in new[] { true, false })
-                    foreach (bool vk in new[] { true, false })
+                    foreach (bool show in new[] { true, false })
                         foreach (bool pf in new[] { true, false })
                         {
-                            harness.Vsync.Checked = v; harness.MouseSmoothing.Checked = m; harness.Vulkan.Checked = vk; harness.Performance.Checked = pf;
-                            Require(Features.Load(temp) is var f && f.DisableVsync == v && f.DisableMouseSmoothing == m && f.EnableVulkan == vk && f.EnablePerformanceMode == pf
-                                && f.NetworkMode == LanNetwork.ModeHost && f.LanHostIp == "26.1.2.3" && f.LanLobbyPort == 4501 && f.LanGamePort == 16568, $"persist options {v}/{m}/{vk}/{pf} while preserving LAN config");
+                            harness.Vsync.Checked = v; harness.MouseSmoothing.Checked = m; harness.Hud.Checked = show; harness.Performance.Checked = pf;
+                            Require(Features.Load(temp) is var f && f.DisableVsync == v && f.DisableMouseSmoothing == m && f.ShowGpuHud == show && f.EnablePerformanceMode == pf
+                                && f.NetworkMode == LanNetwork.ModeHost && f.LanHostIp == "26.1.2.3" && f.LanLobbyPort == 4501 && f.LanGamePort == 16568, $"persist options {v}/{m}/{show}/{pf} while preserving LAN config");
                         }
-            harness.Vsync.Checked = true; harness.MouseSmoothing.Checked = true; harness.Vulkan.Checked = true; harness.Performance.Checked = true;
+            foreach (bool h in new[] { false, true })
+            {
+                harness.Hud.Checked = h;
+                using var saved = new PatcherWindow(temp);
+                Require(saved.Hud.Enabled && saved.Hud.Checked == h, $"independent native HUD persistence {h}");
+            }
+            harness.Vsync.Checked = true; harness.MouseSmoothing.Checked = true; harness.Hud.Checked = true; harness.Performance.Checked = true;
             Task launch = harness.StartGame();
             void Pump(Func<bool> ready)
             {
@@ -692,14 +720,16 @@ internal static class PatcherSkinTests
                 if (!ready()) throw new TimeoutException("UI mock-session test timed out");
             }
             Pump(() => Volatile.Read(ref calls) == 1 && harness.StatusText == "mock-session-ready");
-            Require(received is { DisableVsync: true, DisableMouseSmoothing: true, EnableVulkan: true, EnablePerformanceMode: true }, "switches passed to shared launch runner");
-            Require(harness.SessionActive && !harness.StartButton.Enabled && !harness.Vsync.Enabled && !harness.Vulkan.Enabled && !harness.Performance.Enabled && !harness.ModeButton.Enabled, "one active session and disabled options");
+            Require(received is { DisableVsync: true, DisableMouseSmoothing: true, EnablePerformanceMode: true, ShowGpuHud: true }, "switches passed to shared launch runner");
+            Require(!harness.Hud.Enabled, "HUD locked during game");
+            Require(harness.SessionActive && !harness.StartButton.Enabled && !harness.Vsync.Enabled && !harness.Hud.Enabled && !harness.Performance.Enabled && !harness.ModeButton.Enabled, "one active session and disabled options");
             Require(!All(harness).Single(c => c.Name == "VideoOptionsButton").Enabled, "video settings disabled while game is active");
             harness.OpenVideoOptions().GetAwaiter().GetResult();
             Require(!harness.VideoActive, "video settings cannot open during game");
             harness.StartGame().GetAwaiter().GetResult(); Require(calls == 1, "duplicate launch ignored");
             harness.StopSession(); Pump(() => launch.IsCompleted); launch.GetAwaiter().GetResult();
-            Require(!harness.SessionActive && harness.StartButton.Enabled && harness.Vsync.Enabled && harness.Vulkan.Enabled && harness.Performance.Enabled && harness.ModeButton.Enabled, "cancel cleanup and UI re-enabled");
+            Require(harness.Hud.Enabled, "HUD available again");
+            Require(!harness.SessionActive && harness.StartButton.Enabled && harness.Vsync.Enabled && harness.Hud.Enabled && harness.Performance.Enabled && harness.ModeButton.Enabled, "cancel cleanup and UI re-enabled");
             using var normalExit = new PatcherWindow(temp, (_, _, state, _) => { state("mock-exit-0"); return Task.FromResult(0); });
             _ = normalExit.Handle;
             Task finished = normalExit.StartGame(); Pump(() => finished.IsCompleted); finished.GetAwaiter().GetResult();

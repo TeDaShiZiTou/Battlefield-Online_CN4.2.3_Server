@@ -10,8 +10,14 @@ derive every path from ``__file__`` with string operations.
 import time
 import random
 
+# Embedded Windows CPython 2.3 has time.clock; current test runners do not.
+_clock = getattr(time, 'clock', time.time)
+
 MAX_MAP_PLAYERS = 100
 MAX_SQUAD_MEMBERS = 8
+KIT_SLICE_MAX = 4
+KIT_SLICE_SECONDS = 0.0015
+KIT_SLICE_INTERVAL = 0.016
 # This release ships the four original front-line kits. Assault, Specops and
 # Support collapse into Medic inside Kit::setKitType, so assigning them would
 # only ever produce more medics.
@@ -200,10 +206,195 @@ class Controller:
         self.cached_spawns = None
         self.cached_spawns_time = 0.0
         self.squad_attempts = {}
+        self.spawn_config = None
+        self.assignment_count = 0
+        self.repair_count = 0
+        self.kit_seconds = 0.0
+        self.peak_kit_seconds = 0.0
+        self.log_full = False
+        self.action_log_full = False
+        self.deck_checked = False
+        self.planned = False
         # Native registerHandler deduplicates by PyObject pointer identity.
         self.spawn_handler = self.on_spawn
+        self.kit_work = []
+        self.kit_waiting = {}
+        self.kit_timer = None
+        self.kit_window = None
+        self.kit_inline = 0
+        self.kit_deferred = 0
+        self.kit_batches = 0
+        self.kit_batch_peak = 0.0
+        self.kit_stale = 0
+        self.kit_unarmed = 0
+        self.kit_fallback = 0
+        self.review_due = {}
+        self.review_group = 0
+        self.reused_kits = 0
+        self.order_pending = {}
+        self.order_timers = {}
+        self.order_sent = {}
+        self.order_voice = {}
+        self.issuing_order = False
+        self.support_counts = [0, 0, 0]
+        self.support_dirty = False
+        self.support_bound = False
+        self.support_events = (('PlayerRevived', self.on_revived),
+                               ('PlayerRepairPoint', self.on_repaired),
+                               ('PlayerKilled', self.on_kill),
+                               ('SquadOrder', self.on_order))
 
+    # Observe completed native actions only. No per-shot / per-frame callback,
+    # no forced spawning, and no changes to kills, scores or ammunition.
+    def record_support(self, player, index):
+        try:
+            if (self.status == self.bf2.GameStatus.Playing and self.round_key
+                    and player is not None and player.isAIPlayer()
+                    and (player.index, player.getTeam()) in self.classes):
+                self.support_counts[index] += 1
+                self.support_dirty = True
+        except Exception:
+            pass
+
+    def on_revived(self, victim, actor):
+        self.record_support(actor, 0)
+
+    def on_repaired(self, actor, vehicle):
+        self.record_support(actor, 1)
+
+    def on_kill(self, victim, actor, weapon, assists, obj, slot):
+        try:
+            if weapon is not None and weapon.templateName.lower() in ('at_mine', 'at_mine_projectile'):
+                self.record_support(actor, 2)
+        except Exception:
+            pass
+
+    # SquadOrder(team,squad,pos,type,source) from gpm_pve_sql_easy.
+    # source is an input method, not a player index. Let native orders settle
+    # before repairing missed delivery. Do not store native player handles.
+    def on_order(self, team, squad, pos, kind, source):
+        try:
+            if self.issuing_order or self.status != self.bf2.GameStatus.Playing:
+                return
+            team, squad, kind = first_int(team), first_int(squad), first_int(kind)
+            if team not in (1, 2) or not squad or squad < 1 or not self.round_key:
+                return
+            key = (team, squad)
+            if kind == 0:
+                self.order_pending.pop(key, None)
+                self.order_sent.pop(key, None)
+                return
+            if kind not in (4, 5, 6, 7, 8, 9) or len(pos) != 3:
+                return
+            dest = tuple([float(x) for x in pos])
+            for x in dest:
+                if not -1000000.0 < x < 1000000.0:
+                    return
+            leader = self.bf2.playerManager.getSquadLeader(team, squad)
+            if leader is None or leader.isAIPlayer():
+                return
+            now = self.host.timer_getWallTime()
+            token = (leader.index, kind, dest)
+            last = self.order_sent.get(key)
+            if last and last[0] == token and 0 <= now - last[1] < 2.0:
+                return
+            self.order_sent[key] = (token, now)
+            self.order_pending[key] = (self.round_key, token)
+            if key not in self.order_timers:
+                self.order_timers[key] = self.bf2.Timer(self.deliver_order, 0.25, 0, (key, self.order_pending))
+        except Exception:
+            import sys
+            self.log('squad event failed: ' + str(sys.exc_info()[1]))
+
+    def deliver_order(self, data):
+        try:
+            key, pending = data
+            if pending is not self.order_pending:
+                return
+            timer = self.order_timers.pop(key, None)
+            if timer is not None:
+                timer.destroy()
+            if key not in pending:
+                return
+            generation, token = pending.pop(key)
+            human, kind, dest = token
+            team, squad = key
+            if self.status != self.bf2.GameStatus.Playing or generation != self.round_key:
+                return
+            config = self.read_config()
+            if (config.get('enabled') != '1' or config.get('round') != generation
+                    or self.bf2.serverSettings.getGameMode() not in ROOM_MODES):
+                return
+            pm = self.bf2.playerManager
+            lead = pm.getSquadLeader(team, squad)
+            if (not lead or lead.index != human or lead.isAIPlayer()
+                    or first_int(lead.getTeam()) != team or first_int(lead.getSquadId()) != squad):
+                return
+            required = {7: 2, 9: 3}.get(kind)
+            bots, ready = [], []
+            for bot in pm.getPlayersInSquad(team, squad):
+                if (not bot or not bot.isAIPlayer() or not bot.isAlive()
+                        or first_int(bot.getTeam()) != team or first_int(bot.getSquadId()) != squad):
+                    continue
+                bots.append(bot)
+                if not required or first_int(bot.getKitType()) == required:
+                    ready.append(bot)
+            if not bots:
+                return
+            response = 'AIRMNegative'
+            speaker = bots[0]
+            if ready:
+                speaker = ready[0]
+                accepted = True
+                for bot in ready:
+                    try:
+                        if not first_int(bot.getIfAcceptedOrder()):
+                            accepted = False
+                            break
+                        current = bot.getOrderPosition()
+                        if sum([(current[i]-dest[i])**2 for i in range(3)]) > 4.0:
+                            accepted = False
+                            break
+                    except Exception:
+                        accepted = False
+                        break
+                if not accepted:
+                    self.issuing_order = True
+                    try:
+                        result = self.bf2.gameLogic.issueSquadOrder(team, squad, dest, kind)
+                        accepted = result is None or bool(result)
+                    finally:
+                        self.issuing_order = False
+                if accepted:
+                    response = 'AIRMRoger'
+            now = self.host.timer_getWallTime()
+            previous = self.order_voice.get(key)
+            if previous is None or not 0 <= now - previous < 2.0:
+                self.order_voice[key] = now
+                self.bf2.gameLogic.enqueRadioMessage(speaker.index, response, 'AIRCSquad')
+                self.log('squad order team=%d squad=%d type=%d bot=%d reply=%s' % (
+                    team, squad, kind, speaker.index, response))
+        except Exception:
+            import sys
+            self.log('squad dispatch failed: ' + str(sys.exc_info()[1]))
     def reset_classes(self):
+        self.cancel_kit_work()
+        for timer in self.order_timers.values():
+            try:
+                timer.destroy()
+            except Exception:
+                pass
+        self.order_timers = {}
+        self.review_group = 0
+        self.review_due = {}
+        self.reused_kits = 0
+        self.order_pending = {}
+        self.order_sent = {}
+        self.order_voice = {}
+        self.support_counts = [0, 0, 0]
+        self.support_dirty = False
+        self.deck_checked = False
+        self.planned = False
         self.classes = {}
         self.next_class = {1: 0, 2: 0}
         self.class_bags = {1: [], 2: []}
@@ -214,6 +405,52 @@ class Controller:
         self.cached_spawns = None
         self.cached_spawns_time = 0.0
         self.squad_attempts = {}
+
+    def accept_decks(self, config):
+        # First assignment of this generation only. No waiting for the server,
+        # no second config file and no cross-round player references.
+        self.deck_checked = True
+        if (first_int(config.get('capacity')) or 0) < 64:
+            return
+        packs = {}
+        for team in (1, 2):
+            deck = config.get('deck%d' % team, '')
+            if len(deck) != 52:
+                return
+            for offset in range(0, 52, 4):
+                block = deck[offset:offset+4]
+                if not ('0' in block and '1' in block and '2' in block and '3' in block):
+                    return
+            packs[team] = [int(ch) for ch in deck]
+            packs[team].reverse()
+        self.class_bags = packs
+        self.planned = True
+
+    def prefer_existing(self, player, team, prefix):
+        # Only consume an unused card in the CURRENT group of four. Match the
+        # full native template, not just a class number; never borrow a kit.
+        bag = self.class_bags[team]
+        if not bag or not self.planned:
+            return None
+        try:
+            current = player.getKit()
+            if current is None:
+                return None
+            actual = first_int(player.getKitType())
+            if actual not in KIT_TYPES:
+                return None
+            selected = actual - 1
+            if current.templateName.lower() != (prefix+'_'+BOT_CLASSES[selected]).lower():
+                return None
+            if not player.getPrimaryWeapon():
+                return None
+            start = ((len(bag)-1) // 4) * 4
+            for i in range(len(bag)-1, start-1, -1):
+                if bag[i] == selected:
+                    return bag.pop(i)
+        except Exception:
+            pass
+        return None
 
     def choose_class(self, team):
         # An independently shuffled bag per side: every supported class is
@@ -239,6 +476,111 @@ class Controller:
         if reserved_equipment is not None:
             self.equipment_bags[reserved_equipment[0]].append(reserved_equipment[1])
 
+    def cancel_kit_work(self):
+        timer = self.kit_timer
+        self.kit_timer = None
+        self.kit_window = None
+        self.kit_inline = 0
+        self.kit_work = []
+        self.kit_waiting = {}
+        if timer is not None:
+            try:
+                timer.destroy()
+            except Exception:
+                pass
+
+    def arm_kit_timer(self):
+        if self.kit_timer is None:
+            # The work list also serves as a generation token for late timers.
+            self.kit_timer = self.bf2.Timer(self.drain_kits, KIT_SLICE_INTERVAL, 0, self.kit_work)
+
+    def queue_kit(self, player, team):
+        # Keep ordinary spawns synchronous. Only defer the extra class change,
+        # never soldier creation. Unarmed actors must get a usable kit now.
+        key = (player.index, team)
+        try:
+            now = self.host.timer_getWallTime()
+            if self.kit_window is None or not 0 <= now - self.kit_window < KIT_SLICE_INTERVAL:
+                self.kit_window, self.kit_inline = now, 0
+            if not self.kit_work and self.kit_inline < 2:
+                self.kit_inline += 1
+                return False
+            if not hasattr(self.bf2.playerManager, 'getPlayerByIndex'):
+                self.kit_fallback += 1
+                return False
+            if not player.getPrimaryWeapon():
+                self.kit_waiting.pop(key, None)
+                self.kit_unarmed += 1
+                return False
+            profile = player.getProfileId()
+            if key not in self.kit_waiting:
+                if len(self.kit_work) >= MAX_MAP_PLAYERS:
+                    self.kit_fallback += 1
+                    return False
+                self.arm_kit_timer()
+                self.kit_work.append(key)
+                self.kit_deferred += 1
+            self.kit_waiting[key] = profile
+            return True
+        except Exception:
+            self.kit_waiting.pop(key, None)
+            self.kit_fallback += 1
+            return False
+
+    def drain_kits(self, work):
+        if work is not self.kit_work:
+            return
+        timer = self.kit_timer
+        self.kit_timer = None
+        start = _clock()
+        try:
+            if timer is not None:
+                timer.destroy()
+            config = self.read_spawn_config()
+            if (self.status not in (self.bf2.GameStatus.Playing, self.bf2.GameStatus.PreGame,
+                                    self.bf2.GameStatus.StartCountDown)
+                    or config.get('enabled') != '1' or config.get('round') != self.round_key
+                    or self.bf2.serverSettings.getGameMode() not in ROOM_MODES):
+                self.cancel_kit_work()
+                return
+            for i in range(KIT_SLICE_MAX):
+                if not work or work is not self.kit_work or (i and _clock()-start >= KIT_SLICE_SECONDS):
+                    break
+                key = work.pop(0)
+                if key not in self.kit_waiting:
+                    continue
+                profile = self.kit_waiting.pop(key)
+                try:
+                    p = self.bf2.playerManager.getPlayerByIndex(key[0])
+                    if (p is None or not p.isAIPlayer() or p.getTeam() != key[1]
+                            or p.getProfileId() != profile or not p.isAlive() or p.isManDown()):
+                        self.kit_stale += 1
+                        continue
+                    soldier = p.getDefaultVehicle()
+                    if soldier is None or p.getVehicle() != soldier:
+                        self.kit_stale += 1
+                        continue
+                    self.on_spawn(p, soldier, config)
+                except Exception:
+                    self.kit_stale += 1
+            if work and work is self.kit_work:
+                self.arm_kit_timer()
+            self.kit_batches += 1
+            self.kit_batch_peak = max(self.kit_batch_peak, _clock()-start)
+        except Exception:
+            # The regular reconciliation pass repairs anything still missing.
+            self.cancel_kit_work()
+            self.log('spawn budget interrupted; normal kit audit active')
+
+    def matches_kit(self, player, name, selected):
+        try:
+            current = player.getKit()
+            return (current is not None and current.templateName.lower() == name.lower()
+                    and first_int(player.getKitType()) == KIT_TYPES[selected]
+                    and bool(player.getPrimaryWeapon()))
+        except Exception:
+            return False
+
     def on_spawn(self, player, vehicle, config=None):
         # Same engine-thread API as the original tutorials and gpm_sql.
         # Never replace a human's warehouse equipment or spawn extra players.
@@ -252,19 +594,26 @@ class Controller:
                     self.bf2.GameStatus.Playing, self.bf2.GameStatus.PreGame,
                     self.bf2.GameStatus.StartCountDown):
                 return
-            if config is None:
-                config = self.read_config()
+            native_spawn = config is None
+            if native_spawn:
+                config = self.read_spawn_config()
             if config.get('enabled') != '1' or self.bf2.serverSettings.getGameMode() not in ROOM_MODES:
                 return
             generation = config.get('round', '')
             if not generation:
                 return
             if self.round_key != generation:
+                self.flush_assignments()
                 self.round_key = generation
                 self.pending = []
                 self.reset_classes()
             team = player.getTeam()
             if team not in (1, 2):
+                return
+            key = (player.index, team)
+            sliced = native_spawn and (first_int(config.get('capacity')) or 0) >= 64
+            selected = self.classes.get(key)
+            if sliced and selected is None and self.queue_kit(player, team):
                 return
             faction = self.bf2.gameLogic.getTeamName(team).upper()
             if self.faction_probe is None:
@@ -281,9 +630,19 @@ class Controller:
             if prefix is None:
                 self.log('no verified BOT kits for faction %s' % faction)
                 return
-            key = (player.index, team)
-            selected = self.classes.get(key)
             if selected is None:
+                if not self.deck_checked:
+                    self.accept_decks(config)
+                if vehicle is not None:
+                    selected = self.prefer_existing(player, team, prefix)
+                    if selected is not None:
+                        self.classes[key] = selected
+                        self.next_class[team] += 1
+                        self.loadouts[key] = prefix
+                        self.reused_kits += 1
+                        self.review_due.pop(key, None)
+                        self.kit_waiting.pop(key, None)
+                        return
                 selected = self.choose_class(team)
                 reserved_class = (team, selected)
             family = self.loadouts.get(key)
@@ -295,6 +654,25 @@ class Controller:
                 # reserve from, so nothing is returned when the kit fails.
                 family = prefix
             name = family + '_' + BOT_CLASSES[selected]
+            # Even a first spawn can already carry the selected template.
+            # A class number alone is insufficient (enemy/empty kit).
+            if vehicle is not None and family == prefix and self.matches_kit(player, name, selected):
+                if reserved_class is not None:
+                    self.classes[key] = selected
+                    self.next_class[team] += 1
+                    self.loadouts[key] = family
+                committed = True
+                self.kit_waiting.pop(key, None)
+                self.reused_kits += 1
+                self.review_due.pop(key, None)
+                return
+            # Confirmed repeats skip the queue altogether. Only a real change
+            # should take a slot, never a second pass for a newly drawn class.
+            if sliced and reserved_class is None and self.queue_kit(player, team):
+                return
+            # In-game attribution only: include synchronous engine callbacks
+            # inside spawnObject + setKit, not the whole frame or AI tick.
+            started = _clock()
             try:
                 kit = self.bf2.objectManager.spawnObject(name, (0.0, 0.0, 0.0))
             except Exception:
@@ -318,13 +696,41 @@ class Controller:
                 self.classes[key] = selected
                 self.next_class[team] += 1
             self.loadouts[key] = family
+            self.review_due[key] = True
             committed = True
-            self.log('assigned bot %d team %d kit %s' % (player.index, team, name))
+            self.assignment_count += 1
+            elapsed = max(0.0, _clock() - started)
+            self.kit_seconds += elapsed
+            self.peak_kit_seconds = max(self.peak_kit_seconds, elapsed)
         except Exception:
             import sys
             if not committed:
                 self.return_reservations(reserved_class, reserved_equipment)
             self.log('BOT class assignment failed: ' + str(sys.exc_info()[1]))
+
+    def flush_assignments(self):
+        if self.reused_kits:
+            self.log('repeat spawn kits reused=%d round=%s' % (self.reused_kits, self.round_key))
+            self.reused_kits = 0
+        if self.support_dirty:
+            self.log('bot_support round=%s revives=%d repair_points=%d mine_kills=%d' % (
+                self.round_key, self.support_counts[0], self.support_counts[1], self.support_counts[2]))
+            self.support_dirty = False
+        if self.assignment_count:
+            self.log('assigned kits=%d repairs=%d round=%s server_deck=%d kit_total_ms=%.2f kit_peak_ms=%.2f' % (
+                self.assignment_count, self.repair_count, self.round_key, self.planned,
+                self.kit_seconds * 1000.0, self.peak_kit_seconds * 1000.0))
+            self.assignment_count = 0
+            self.repair_count = 0
+            self.kit_seconds = 0.0
+            self.peak_kit_seconds = 0.0
+        if self.kit_deferred or self.kit_batches or self.kit_unarmed or self.kit_fallback:
+            self.log('spawn budget deferred=%d batches=%d peak_ms=%.2f pending=%d stale=%d unarmed=%d fallback=%d round=%s' % (
+                self.kit_deferred, self.kit_batches, self.kit_batch_peak * 1000.0,
+                len(self.kit_waiting), self.kit_stale, self.kit_unarmed, self.kit_fallback, self.round_key))
+            self.kit_deferred = self.kit_batches = self.kit_stale = 0
+            self.kit_unarmed = self.kit_fallback = 0
+            self.kit_batch_peak = 0.0
 
     def log(self, message):
         if message != self.last_message:
@@ -335,16 +741,48 @@ class Controller:
                 pass
             self.last_message = message
             # Release engines may discard host.log. Keep bounded local evidence.
+            spill = self.log_full
+            filename = 'local-room-bots.log'
+            if spill:
+                if self.action_log_full or not (message.startswith('squad ') or message.startswith('bot_support ')
+                        or message.startswith('assigned kits=') or message.startswith('repeat spawn ')
+                        or message.startswith('spawn budget ')):
+                    return
+                filename = 'local-room-actions.log'
             try:
-                path = sibling_file(self.config, 'local-room-bots.log')
+                path = sibling_file(self.config, filename)
                 file = open(path, 'a')
                 try:
+                    file.seek(0, 2)
                     if file.tell() < 1048576:
                         file.write('%d %s\n' % (time.time(), message))
+                    elif spill:
+                        self.action_log_full = True
+                    else:
+                        self.log_full = True
                 finally:
                     file.close()
             except (IOError, OSError, AttributeError):
                 pass
+
+    def read_spawn_config(self):
+        # Only coalesce a burst of callbacks on the engine thread. Invalidate
+        # on a status change, a timer tick, either clock rewinding or a pause.
+        try:
+            stamp = self.host.timer_getWallTime()
+        except Exception:
+            stamp = None
+        if type(stamp) not in (int, float):
+            return self.read_config()
+        now = time.time()
+        if self.spawn_config is not None:
+            start, wall, values = self.spawn_config
+            if 0 <= stamp - start < 0.05 and 0 <= now - wall < 0.05:
+                return values
+        self.spawn_config = None
+        values = self.read_config()
+        self.spawn_config = (stamp, now, values)
+        return values
 
     def read_config(self):
         file = open(self.config, 'r')
@@ -395,9 +833,19 @@ class Controller:
         self.log('tickets=%d applied round=%s' % (target, self.round_key))
 
     def on_status(self, status):
+        self.spawn_config = None
+        self.flush_assignments()
         self.status = status
         self.log('status=%s' % status)
         if status in (self.bf2.GameStatus.EndGame, self.bf2.GameStatus.NotConnected):
+            if self.support_bound:
+                for name, callback in self.support_events:
+                    try:
+                        self.host.unregisterHandler(name, callback)
+                    except Exception:
+                        pass
+                self.support_bound = False
+            self.log_full = False
             if self.timer is not None:
                 self.timer.destroy()
                 self.timer = None
@@ -413,6 +861,7 @@ class Controller:
             self.timer.setRecurring(3)
 
     def tick(self, unused=None):
+        self.spawn_config = None
         config = None
         if self.status in (self.bf2.GameStatus.PreGame, self.bf2.GameStatus.Playing,
                            self.bf2.GameStatus.StartCountDown):
@@ -421,18 +870,35 @@ class Controller:
             except Exception:
                 import sys
                 self.log('config read failed: ' + str(sys.exc_info()[1]))
+        # Local to this tick; addBot queues an event for a later update. Never
+        # retain player objects between ticks or use a partial roster to fill.
+        roster = None
+        if config is not None and config.get('enabled') == '1':
+            try:
+                if self.bf2.serverSettings.getGameMode() in ROOM_MODES:
+                    roster = self.player_snapshot()
+                    if not self.support_bound and hasattr(self.host, 'registerHandler'):
+                        self.support_bound = True
+                        for name, callback in self.support_events:
+                            try:
+                                self.host.registerHandler(name, callback)
+                            except Exception:
+                                self.log('support event unavailable: ' + name)
+            except Exception:
+                # A disconnect can invalidate a handle. Keep independent retries.
+                pass
         try:
-            self.reconcile_classes(config)
+            self.reconcile_classes(config, roster)
         except Exception:
             import sys
             self.log('class reconciliation failed: ' + str(sys.exc_info()[1]))
         try:
-            self.fill(config)
+            self.fill(config, roster)
         except Exception:
             import sys
             self.log('fill failed: ' + str(sys.exc_info()[1]))
         try:
-            self.reconcile_squad(config)
+            self.reconcile_squad(config, roster)
         except Exception:
             import sys
             self.log('squad reconciliation failed: ' + str(sys.exc_info()[1]))
@@ -441,8 +907,12 @@ class Controller:
         except Exception:
             import sys
             self.log('ticket limit failed: ' + str(sys.exc_info()[1]))
+        self.flush_assignments()
 
-    def reconcile_classes(self, config=None):
+    def player_snapshot(self):
+        return [(p, p.getTeam(), p.isAIPlayer()) for p in self.bf2.playerManager.getPlayers()]
+
+    def reconcile_classes(self, config=None, roster=None):
         # Spawn callbacks can precede Playing or a later native loadout update.
         # Verify live kits after the spawn finishes; never repeatedly replace a
         # matching kit, a dead/vehicle-only bot, a human, or a training actor.
@@ -453,24 +923,42 @@ class Controller:
             config = self.read_config()
         if config.get('enabled') != '1' or not config.get('round') or self.bf2.serverSettings.getGameMode() not in ROOM_MODES:
             return
-        for player in self.bf2.playerManager.getPlayers():
+        if roster is None:
+            roster = [(p, None, None) for p in self.bf2.playerManager.getPlayers()]
+        # Ignore queued work; audit assigned bots over three crowded-room ticks.
+        grouped = len(roster) >= 64 and self.round_key == config['round']
+        group = self.review_group
+        self.review_group = (group + 1) % 3
+        for player, team, ai in roster:
             try:
-                if not player.isAIPlayer() or not player.isAlive():
+                if ai is None:
+                    ai = player.isAIPlayer()
+                if not ai:
                     continue
-                key = (player.index, player.getTeam())
+                if team is None:
+                    team = player.getTeam()
+                key = (player.index, team)
+                if key in self.kit_waiting:
+                    continue
                 selected = self.classes.get(key)
+                if grouped and selected is not None and key not in self.review_due and player.index % 3 != group:
+                    continue
+                if not player.isAlive():
+                    continue
                 actual = first_int(player.getKitType())
+                self.review_due.pop(key, None)
                 if self.round_key != config['round'] or selected is None or actual != KIT_TYPES[selected]:
+                    before = self.assignment_count
+                    if self.round_key != config['round']:
+                        before = 0
                     self.on_spawn(player, None, config)
-                    selected = self.classes.get(key)
-                    if selected is not None:
-                        self.log('verified bot %s team %s requested=%d actual=%s' % (
-                            player.index, player.getTeam(), KIT_TYPES[selected], actual))
+                    if self.assignment_count > before:
+                        self.repair_count += 1
             except Exception:
                 import sys
                 self.log('BOT class verification failed: ' + str(sys.exc_info()[1]))
 
-    def reconcile_squad(self, config=None):
+    def reconcile_squad(self, config=None, roster=None):
         # Put the sole human into Squad 1 first (promoted to leader by native
         # SquadAutoLeaderPatch on BFO.MainDLL.dll 0x0EE24C), then join idle
         # friendly bots up to SquadManager's native 8-member cap (0x100EF355)
@@ -482,23 +970,22 @@ class Controller:
         if config.get('enabled') != '1' or not config.get('round') or self.bf2.serverSettings.getGameMode() not in ROOM_MODES:
             return
         if self.round_key != config.get('round'):
+            self.flush_assignments()
             self.pending = []
             self.reset_classes()
             self.round_key = config.get('round')
         pmgr = self.bf2.playerManager
         if not hasattr(pmgr, 'addToSquad'):
             return
-        players = pmgr.getPlayers()
-        humans = []
-        for p in players:
-            if not p.isAIPlayer():
-                humans.append(p)
+        if roster is None:
+            roster = self.player_snapshot()
+        humans = [(p, team) for p, team, ai in roster if not ai]
         if len(humans) != 1:
             return
-        human = humans[0]
+        human, team = humans[0]
         if not hasattr(human, 'getSquadId'):
             return
-        human_team = first_int(human.getTeam())
+        human_team = first_int(team)
         if human_team not in (1, 2):
             return
         human_sqid = first_int(human.getSquadId())
@@ -532,15 +1019,17 @@ class Controller:
             return
         in_squad = 0
         idle_bots = []
-        for p in players:
-            if first_int(p.getTeam()) != human_team:
+        for p, team, ai in roster:
+            if first_int(team) != human_team:
                 continue
             if not hasattr(p, 'getSquadId'):
                 continue
             sqid = first_int(p.getSquadId())
             if sqid == human_sqid:
                 in_squad += 1
-            elif sqid == 0 and p.isAIPlayer():
+                if in_squad >= MAX_SQUAD_MEMBERS:
+                    return
+            elif sqid == 0 and ai:
                 idle_bots.append(p)
         for bot in idle_bots:
             if in_squad >= MAX_SQUAD_MEMBERS:
@@ -558,7 +1047,7 @@ class Controller:
             else:
                 self.log('engine rejected bot %d team %d squad %d' % (bot.index, human_team, human_sqid))
 
-    def fill(self, config=None):
+    def fill(self, config=None, roster=None):
         if self.status not in (self.bf2.GameStatus.PreGame, self.bf2.GameStatus.Playing,
                                self.bf2.GameStatus.StartCountDown):
             return
@@ -568,15 +1057,16 @@ class Controller:
         if config.get('enabled') != '1' or mode not in ROOM_MODES:
             return
         if self.round_key != config.get('round'):
+            self.flush_assignments()
             self.pending = []
             self.reset_classes()
             self.round_key = config.get('round')
             self.log('round=%s mode=%s capacity=%s' % (
                 self.round_key, mode, config.get('capacity', '16')))
-        players = self.bf2.playerManager.getPlayers()
-        roster = [(p.getTeam(), p.isAIPlayer()) for p in players]
+        if roster is None:
+            roster = self.player_snapshot()
         cap_text = config.get('capacity', '16')
-        deficits = additions(roster, int(cap_text))
+        deficits = additions([(team, ai) for p, team, ai in roster], int(cap_text))
         if deficits == (0, 0):
             state = (len(roster), cap_text)
             if self.last_roster_state != state:
@@ -587,7 +1077,7 @@ class Controller:
         # ai_addBot queues an engine event. Reserve its slot until it appears
         # in the actual player roster, so a slow load never creates duplicates.
         now = time.time()
-        indices = [p.index for p in players]
+        indices = [p.index for p, team, ai in roster]
         # Slow loads can take more than 15 seconds to materialize addBot.
         # Expiring a reservation while that engine event remains queued causes
         # duplicate requests and can overfill a 100-player map. Release only
@@ -611,7 +1101,7 @@ class Controller:
         capacity = min(MAX_MAP_PLAYERS, max(1, int(config.get('capacity', '16'))))
         for team in (1, 2):
             outstanding = len([1 for entry in self.pending if entry[1] not in indices])
-            if len(players) + outstanding >= capacity:
+            if len(roster) + outstanding >= capacity:
                 break
             reserved = len([1 for entry in self.pending if entry[0] == team])
             if deficits[team-1] <= reserved:

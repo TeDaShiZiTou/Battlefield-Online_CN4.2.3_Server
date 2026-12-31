@@ -186,14 +186,15 @@ class PlayerStat:
 		self.vehicles = {}
 		for v in range(0, NUM_VEHICLE_TYPES + 1):
 			self.vehicles[v] = VehicleStat(v)
-			self.vehicles[v].reset()
 		
 		for v in range(NUM_VEHICLE_ID_BEGIN, NUM_VEHICLE_ID_BEGIN + NUM_VEHICLE + 1):
 			self.vehicles[v] = VehicleStat(v)
-			self.vehicles[v].reset()
 				
 		# weapons
 		self.weapons = {}
+		# WeaponStat.enter/exit own this sparse set. Unknown type and ID
+		# can remain open independently of currentWeapon(Type).
+		self.activeWeapons = {}
 		for w in range(0, NUM_WEAPON_TYPES + 1):
 			if not w in self.weapons:
 				self.weapons[w] = WeaponStat(w)
@@ -421,6 +422,7 @@ class PlayerStat:
 	
 class ObjectStat: 
 	def __init__(self, type):
+		# Dispatch once to the concrete reset, including VehicleStat fields.
 		self.reset()
 		self.type = type
 	
@@ -449,7 +451,9 @@ class ObjectStat:
 	
 	def exit(self, player):
 		if self.enterAt == 0: return
-		time = self.timeInObject
+		# Final settlement: reading timeInObject also resets enterAt to a
+		# second time sample that would immediately be discarded here.
+		self.rawTimeInObject += date() - self.enterAt
 		self.enterAt = 0
 		
 		self.score += player.score.score - self.enterScore
@@ -459,8 +463,9 @@ class ObjectStat:
 		if name in self.__dict__: return self.__dict__[name]
 		elif name == 'timeInObject' or name == 'rtime':
 			if self.enterAt:
-				self.rawTimeInObject += date() - self.enterAt
-				self.enterAt = date()
+				now = date()
+				self.rawTimeInObject += now - self.enterAt
+				self.enterAt = now
 			return self.rawTimeInObject
 		#elif name == 'timeInKit':
 		#	if self.pickUpAt:
@@ -478,9 +483,6 @@ class ObjectStat:
 
 
 class VehicleStat(ObjectStat): 
-	def __init__(self, type):
-		ObjectStat.__init__(self, type)
-		self.reset()
 	
 	def reset(self):	
 		ObjectStat.reset(self)
@@ -490,12 +492,6 @@ class VehicleStat(ObjectStat):
 
 
 class KitStat(ObjectStat):
-	def __init__(self, type):
-		ObjectStat.__init__(self, type)
-		self.reset()
-
-	def reset(self):
-		ObjectStat.reset(self)
 
 	
 	def enter(self, player):
@@ -511,12 +507,6 @@ class KitStat(ObjectStat):
 
 
 class WeaponStat(ObjectStat):
-	def __init__(self, type):
-		ObjectStat.__init__(self, type)
-		self.reset()
-		
-	def reset(self):
-		ObjectStat.reset(self)
 		
 	def enter(self, player):
 		if self.type < NUM_WEAPON_ID_BEGIN:
@@ -529,10 +519,13 @@ class WeaponStat(ObjectStat):
 			player.stats.currentWeapon = self.type
 
 		ObjectStat.enter(self, player)
+		player.stats.activeWeapons[self.type] = self
 	
 	def exit(self,player):
-		time = date() - self.enterAt
 		ObjectStat.exit(self, player)
+		active = player.stats.activeWeapons
+		if active.get(self.type) is self:
+			del active[self.type]
 
 #	def pickUp(self, player):
 #		if self.pickUpAt == 0:
@@ -609,7 +602,8 @@ def onEnterVehicle(player, vehicle, freeSoldier = False):
 	else: rootVehicle = vehicle
 
 	if vehicleType != VEHICLE_TYPE_SOLDIER:
-		for w in player.stats.weapons.itervalues():
+		# Python 2.3 values() snapshots the set; exit removes its entry.
+		for w in player.stats.activeWeapons.values():
 			w.exit(player)
 	
 	weapon = player.getPrimaryWeapon()
@@ -632,10 +626,9 @@ def onEnterVehicle(player, vehicle, freeSoldier = False):
 		player.stats.lastVehicleType = vehicleType
 		player.stats.lastVehicle = vehicleID
 		
-	weapon = player.getPrimaryWeapon()
 	if weapon:
-		player.stats.lastWeaponType = getWeaponType(weapon.templateName)
-		player.stats.lastWeapon = getWeaponID(weapon.templateName)
+		player.stats.lastWeaponType = weaponType
+		player.stats.lastWeapon = weaponID
 	
 	#collectBulletsFired(player)
 
@@ -673,10 +666,9 @@ def onExitVehicle(player, vehicle):
 	if vehicleID in player.stats.vehicles:
 		player.stats.vehicles[vehicleID].exit(player)
 
-	weapon = player.getPrimaryWeapon()
 	if weapon:
-		player.stats.lastWeaponType = getWeaponType(weapon.templateName)
-		player.stats.lastWeapon = getWeaponID(weapon.templateName)
+		player.stats.lastWeaponType = weaponType
+		player.stats.lastWeapon = weaponID
 
 	#collectBulletsFired(player)
 	
@@ -685,10 +677,14 @@ def onExitVehicle(player, vehicle):
 def onPlayerSpawn(player, soldier):
 	if player == None or not getattr(player, 'stats', None): return
 
-	startSpawned(player)
-	if player.getSquadId() != 0: startInSquad(player)
-	if player.isSquadLeader(): startAsSql(player)		
-	if player.isCommander(): startAsCmd(player)
+	# One engine timestamp for state transitions belonging to this spawn.
+	now = date()
+	stats = player.stats
+	stats.spawnedAt = now
+	stats.spawnedTeam = player.getTeam()
+	if player.getSquadId() != 0: stats.joinedSquadAt = now
+	if player.isSquadLeader(): stats.becameSqlAt = now
+	if player.isCommander(): stats.becameCmdAt = now
 
 	onEnterVehicle(player, soldier)
 	player.soldier = soldier
@@ -722,7 +718,7 @@ def onDropKit(player, kit):
 	if kitType in player.stats.kits:
 		player.stats.kits[kitType].exit(player)
 	
-	for w in player.stats.weapons.itervalues():
+	for w in player.stats.activeWeapons.values():
 		w.exit(player)
 		#w.drop(player)
 	

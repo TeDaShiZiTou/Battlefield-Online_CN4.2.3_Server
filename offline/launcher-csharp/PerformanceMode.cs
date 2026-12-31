@@ -35,6 +35,9 @@ internal static class PerformanceMode
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetProcessInformation(IntPtr hProcess, int processInformationClass, ref ProcessPowerThrottlingState processInformation, int processInformationSize);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessPriorityBoost(IntPtr hProcess, bool disablePriorityBoost);
+
     public static void ConfigureEnvironment(ProcessStartInfo start, bool enabled)
     {
         string existing = start.EnvironmentVariables.ContainsKey("__COMPAT_LAYER")
@@ -54,10 +57,11 @@ internal static class PerformanceMode
         start.EnvironmentVariables["__COMPAT_LAYER"] = string.Join(" ", tokens);
     }
 
-    public static (bool PriorityApplied, uint PowerThrottlingMask) ApplyToProcess(Process process, bool enabled)
+    public static (bool PriorityApplied, uint PowerThrottlingMask, bool PriorityBoostEnabled) ApplyToProcess(Process process, bool enabled)
     {
-        if (!enabled) return (false, 0);
+        if (!enabled) return (false, 0, false);
         bool priorityOk = false;
+        bool boostOk = false;
         uint appliedMask = 0;
         try
         {
@@ -65,6 +69,11 @@ internal static class PerformanceMode
             priorityOk = true;
         }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException or NotSupportedException) { }
+        try
+        {
+            boostOk = SetProcessPriorityBoost(process.Handle, false);
+        }
+        catch (Exception error) when (error is EntryPointNotFoundException or DllNotFoundException or Win32Exception or InvalidOperationException) { }
         try
         {
             uint fullMask = ProcessPowerThrottlingExecutionSpeed | ProcessPowerThrottlingIgnoreTimerResolution;
@@ -92,7 +101,7 @@ internal static class PerformanceMode
             }
         }
         catch (Exception error) when (error is EntryPointNotFoundException or DllNotFoundException or Win32Exception or InvalidOperationException) { }
-        return (priorityOk, appliedMask);
+        return (priorityOk, appliedMask, boostOk);
     }
 
     public static object Describe(bool enabled) => new
@@ -132,6 +141,7 @@ internal static class PerformanceModeTests
             var applied = PerformanceMode.ApplyToProcess(self, true);
             appliedMask = applied.PowerThrottlingMask;
             Need(applied.PriorityApplied && self.PriorityClass == ProcessPriorityClass.AboveNormal, "AboveNormal priority applied cleanly");
+            Need(applied.PriorityBoostEnabled, "dynamic process priority boost enabled cleanly");
             Need(appliedMask is 0x1u or 0x5u, $"SetProcessInformation(ProcessPowerThrottling) succeeded (mask=0x{appliedMask:x})");
         }
         finally

@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using System.Text;
 
 namespace BfoOffline;
@@ -151,8 +150,11 @@ internal static partial class SelfTests
         Require(liveRosterIteration, "player iteration follows authoritative engine IDs rather than guessed capacity bounds");
         Require(File.ReadAllText(init).Contains("import bf2.offline_bots"), "BOT controller is registered by the engine entrypoint");
         string aiPath = Path.Combine(root, "runtime", "mods", "bfo", "ai.vfs");
-        using var file = File.OpenRead(aiPath); file.Position = 0x1918;
-        using var zip = new ZLibStream(file, CompressionMode.Decompress); using var reader = new StreamReader(zip, Encoding.ASCII); string ai = reader.ReadToEnd();
+        byte[] archive = File.ReadAllBytes(aiPath);
+        var (_, _, entries) = EafsArchive.ReadDirectory(archive);
+        var defaults = entries.Single(e => e.Name.Equals("aidefaultmultiplayer.ai", StringComparison.OrdinalIgnoreCase));
+        string ai = Encoding.ASCII.GetString(EafsArchive.Extract(archive, defaults));
+        Require(ai.Contains("aiSettings.setAutoSpawnBots 0"), "multiplayer automatic spawn disabled (by entry name)");
         return new { success = true, scope = "static-runtime-validation; no game launch", implementation = "C# checks + embedded Python 2.3 adapter", count = tests.Count, tests,
             maps = audit.Sources, map_count = audit.Sources.Length, spawn_links = audit.Sources.Sum(s => s.Links),
             embedded_controller = new { path = module, sha256 = Atomic.Hash(File.ReadAllBytes(module)), python23_compatible = !oldGenerator,

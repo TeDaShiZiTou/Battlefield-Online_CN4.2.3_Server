@@ -215,7 +215,7 @@ internal static partial class SelfTests
                     Require(store.OpenItem(63, U32(source)).Status == 1, "cross-account package");
                 }
             });
-            Test("All 355 listed regular weapons and 221 armor activate equip and persist", () => {
+            Test("All 355 listed regular weapons and 218 armor activate equip and persist", () => {
                 var store = new Inventory(root, Path.Combine(temp, "all-equipment.sqlite3"));
                 FundShopFixture(store, 62);
                 int weapons = 0, armor = 0;
@@ -245,7 +245,7 @@ internal static partial class SelfTests
                     Require(saved.Body.SequenceEqual(Join(body, Bytes(0))), "equip acknowledgement");
                     Require(JsonSerializer.Serialize(saved.State) == JsonSerializer.Serialize(store.StateFor(62)), "equip reconnect");
                 }
-                Require(weapons == 355 && armor == 221, "ordinary equipment coverage");
+                Require(weapons == 355 && armor == 218, "ordinary equipment coverage");
                 Require(store.OpenItem(62, U32(999999)).Status == 1, "unowned activation");
             });
             Test("Native class-index wire alignment preserves original saved kits", () => {
